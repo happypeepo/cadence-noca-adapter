@@ -23,10 +23,13 @@ from noca_voice.devex import (
     ensure_model_weights,
     get_process_rss_mb,
     install_service,
+    is_ephemeral_uvx_path,
     render_launchd_plist,
     render_systemd_unit,
     render_vu_bar,
     resolve_executable_path,
+    resolve_mcp_command,
+    resolve_service_command,
     resolve_skill_dir,
     run_doctor,
     run_init,
@@ -50,11 +53,13 @@ class _FakeCLI:
         version_text: str = "1.2.3",
         fail_mcp_add: bool = False,
         fail_version: bool = False,
+        skill_upload_error: Exception | None = None,
     ) -> None:
         self.sandboxes = sandboxes if sandboxes is not None else []
         self.version_text = version_text
         self.fail_mcp_add = fail_mcp_add
         self.fail_version = fail_version
+        self.skill_upload_error = skill_upload_error
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
 
     async def version(self) -> str:
@@ -104,6 +109,8 @@ class _FakeCLI:
 
     async def sandbox_skill_upload(self, sandbox: str, skill_dir: Path) -> dict[str, Any]:
         self.calls.append(("sandbox_skill_upload", (sandbox, skill_dir), {}))
+        if self.skill_upload_error is not None:
+            raise self.skill_upload_error
         return {"ok": True}
 
 
@@ -233,6 +240,170 @@ def test_ensure_model_weights_download_success_and_mismatch(tmp_path: Path) -> N
         ensure_model_weights(tmp_path / "missing", spec, download_fn=missing_download)
 
 
+def _make_mlx_spec_with_payloads() -> tuple[ModelSpec, dict[str, bytes]]:
+    base = MODEL_SPECS["nano-q3-mlx"]
+    payloads: dict[str, bytes] = {base.filename: b"primary-mlx-weights"}
+    supporting_hashes: dict[str, str] = {}
+    for filename in base.supporting_files:
+        data = f"support-bytes:{filename}".encode()
+        payloads[filename] = data
+        supporting_hashes[filename] = hashlib.sha256(data).hexdigest()
+    spec = base.model_copy(
+        update={
+            "sha256": hashlib.sha256(payloads[base.filename]).hexdigest(),
+            "size_bytes": len(payloads[base.filename]),
+            "supporting_files": supporting_hashes,
+        }
+    )
+    return spec, payloads
+
+
+def test_ensure_model_weights_downloads_and_verifies_all_supporting_files(tmp_path: Path) -> None:
+    assert len(MODEL_SPECS["nano-q3-mlx"].supporting_files) == 7
+    spec, payloads = _make_mlx_spec_with_payloads()
+    downloaded_calls: list[tuple[str, str, str]] = []
+
+    def fake_file_download(url: str, dest: Path, expected_sha: str) -> Path:
+        downloaded_calls.append((url, dest.name, expected_sha))
+        dest.write_bytes(payloads[dest.name])
+        return dest
+
+    result = ensure_model_weights(tmp_path, spec, file_download_fn=fake_file_download)
+    model_dir = tmp_path / spec.variant
+    assert result == model_dir / spec.filename
+    assert len(downloaded_calls) == 8
+    expected_calls = [
+        (spec.url, spec.filename, spec.sha256),
+        *[
+            (spec.supporting_file_url(name), name, sha)
+            for name, sha in spec.supporting_files.items()
+        ],
+    ]
+    assert downloaded_calls == expected_calls
+    for filename, data in payloads.items():
+        assert (model_dir / filename).read_bytes() == data
+
+    def fail_if_called(_url: str, _dest: Path, _sha: str) -> Path:
+        raise AssertionError("Should reuse verified primary and supporting files")
+
+    assert ensure_model_weights(tmp_path, spec, file_download_fn=fail_if_called) == result
+
+
+def test_ensure_model_weights_deletes_corrupted_supporting_file(tmp_path: Path) -> None:
+    spec, payloads = _make_mlx_spec_with_payloads()
+    model_dir = tmp_path / "existing" / spec.variant
+    model_dir.mkdir(parents=True)
+    for filename, data in payloads.items():
+        (model_dir / filename).write_bytes(data)
+
+    corrupted = model_dir / "tokenizer.json"
+    corrupted.write_bytes(b"corrupted-tokenizer")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        ensure_model_weights(tmp_path / "existing", spec)
+    assert not corrupted.exists()
+    assert (model_dir / spec.filename).is_file()
+    assert (model_dir / "config.json").is_file()
+
+    def bad_support_download(_url: str, dest: Path, _sha: str) -> Path:
+        if dest.name == "chat_template.jinja":
+            dest.write_bytes(b"bad-template")
+        else:
+            dest.write_bytes(payloads[dest.name])
+        return dest
+
+    bad_dir = tmp_path / "bad_dl"
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        ensure_model_weights(bad_dir, spec, file_download_fn=bad_support_download)
+    assert not (bad_dir / spec.variant / "chat_template.jinja").exists()
+
+    legacy_dir = tmp_path / "legacy"
+
+    def legacy_download(_spec: ModelSpec, dest: Path) -> Path:
+        dest.write_bytes(payloads[dest.name])
+        return dest
+
+    ensure_model_weights(legacy_dir, spec, download_fn=legacy_download)
+    assert (legacy_dir / spec.variant / spec.filename).is_file()
+    assert not (legacy_dir / spec.variant / "config.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/home/alice/.cache/uv/archive-v0/abc123/bin/noca-voice", True),
+        ("/root/.local/share/uv/archive-v1/xyz/bin/noca-voice", True),
+        ("/Users/bob/.cache/uv/archive/xyz/bin/noca-voice", True),
+        ("/tmp/uvx-12345/bin/noca-voice", True),
+        ("/private/tmp/noca-voice", True),
+        (r"C:\Users\bob\.cache\uv\archive-v0\abc\Scripts\noca-voice.exe", True),
+        ("/home/alice/.local/bin/noca-voice", False),
+        ("/opt/homebrew/bin/noca-voice", False),
+        ("/usr/local/bin/noca-voice", False),
+        ("/home/alice/.local/share/uv/tools/noca-voice/bin/noca-voice", False),
+    ],
+)
+def test_is_ephemeral_uvx_path(path: str, expected: bool) -> None:
+    assert is_ephemeral_uvx_path(path) is expected
+
+
+def test_resolve_mcp_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert resolve_mcp_command("/custom/noca-voice") == (
+        "/custom/noca-voice",
+        ("mcp-serve",),
+        None,
+    )
+
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: "/home/alice/.local/bin/noca-voice" if name == "noca-voice" else None,
+    )
+    assert resolve_mcp_command() == ("/home/alice/.local/bin/noca-voice", ("mcp-serve",), None)
+
+    def which_ephemeral_with_uvx(name: str) -> str | None:
+        if name == "noca-voice":
+            return "/home/alice/.cache/uv/archive-v0/abc/bin/noca-voice"
+        if name == "uvx":
+            return "/opt/bin/uvx"
+        return None
+
+    monkeypatch.setattr(shutil, "which", which_ephemeral_with_uvx)
+    cmd, args, warning = resolve_mcp_command()
+    assert cmd == "/opt/bin/uvx"
+    assert args == ("noca-voice", "mcp-serve")
+    assert warning is not None
+    assert "ephemeral" in warning.lower()
+    assert "uv tool install noca-voice" in warning
+
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: "/opt/bin/uvx" if name == "uvx" else None,
+    )
+    cmd, args, warning = resolve_mcp_command()
+    assert cmd == "/opt/bin/uvx"
+    assert args == ("noca-voice", "mcp-serve")
+    assert warning is not None
+    assert "not found" in warning.lower()
+
+    ephemeral_path = "/tmp/uvx-xyz/bin/noca-voice"
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: ephemeral_path if name == "noca-voice" else None,
+    )
+    cmd, args, warning = resolve_mcp_command()
+    assert cmd == ephemeral_path
+    assert args == ("mcp-serve",)
+    assert warning is not None
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    cmd, args, warning = resolve_mcp_command()
+    assert cmd == sys.executable
+    assert args == ("mcp-serve",)
+    assert warning is not None
+
+
 def test_resolve_skill_dir_and_executable(monkeypatch: pytest.MonkeyPatch) -> None:
     skill_dir = resolve_skill_dir()
     assert skill_dir.name == "noca-voice-ingress"
@@ -340,6 +511,90 @@ async def test_run_init_no_sandbox_skips_sandbox_scoped_steps(tmp_path: Path) ->
     assert any("skipping" in step.lower() for step in report.steps)
 
 
+async def test_run_init_ephemeral_uvx_warns_and_registers_uvx_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_which(name: str) -> str | None:
+        if name == "noca-voice":
+            return "/home/alice/.cache/uv/archive-v0/xyz/bin/noca-voice"
+        if name == "uvx":
+            return "/opt/bin/uvx"
+        return None
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+    settings = Settings(model_cache_dir=tmp_path / "cache", model_variant="nano-q3-gguf")
+    cli = _FakeCLI(sandboxes=[])
+    payload = b"gguf-bytes"
+    spec = MODEL_SPECS["nano-q3-gguf"]
+    downloaded: list[str] = []
+
+    def fake_file_download(url: str, dest: Path, _sha: str) -> Path:
+        downloaded.append(url)
+        dest.write_bytes(payload)
+        return dest
+
+    monkeypatch.setitem(
+        MODEL_SPECS,
+        "nano-q3-gguf",
+        spec.model_copy(
+            update={"sha256": hashlib.sha256(payload).hexdigest(), "size_bytes": len(payload)}
+        ),
+    )
+
+    report = await run_init(
+        settings,
+        skip_download=False,
+        cli=cli,
+        mic_check_fn=lambda: (True, "ok"),
+        file_download_fn=fake_file_download,
+    )
+
+    assert downloaded == [spec.url]
+    assert report.mcp_added is True
+    assert any("uv tool install noca-voice" in step for step in report.steps)
+    mcp_add_kwargs = cli.calls[1][2]
+    assert mcp_add_kwargs["command"] == "/opt/bin/uvx"
+    assert mcp_add_kwargs["args"] == ("noca-voice", "mcp-serve")
+
+
+async def test_run_init_idempotent_skill_upload_already_exists_and_other_error(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(model_cache_dir=tmp_path / "cache", model_variant="nano-q3-gguf")
+    skill_dir = tmp_path / "skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("---\nname: noca-voice-ingress\n---\n", encoding="utf-8")
+
+    cli_exists = _FakeCLI(skill_upload_error=RuntimeError("destination already exists"))
+    report = await run_init(
+        settings,
+        sandbox="dev-box",
+        skip_download=True,
+        cli=cli_exists,
+        mic_check_fn=lambda: (True, "ok"),
+        skill_dir=skill_dir,
+        executable_path="/usr/local/bin/noca-voice",
+    )
+    assert report.skill_uploaded is True
+    assert any(
+        "already installed" in step.lower() and "kept existing" in step.lower()
+        for step in report.steps
+    )
+
+    cli_perm = _FakeCLI(skill_upload_error=RuntimeError("permission denied"))
+    with pytest.raises(RuntimeError, match="permission denied"):
+        await run_init(
+            settings,
+            sandbox="dev-box",
+            skip_download=True,
+            cli=cli_perm,
+            mic_check_fn=lambda: (True, "ok"),
+            skill_dir=skill_dir,
+            executable_path="/usr/local/bin/noca-voice",
+        )
+
+
 def test_get_process_rss_mb_platform_units(monkeypatch: pytest.MonkeyPatch) -> None:
     rss = get_process_rss_mb()
     assert isinstance(rss, float)
@@ -413,6 +668,7 @@ async def test_run_doctor_healthy(tmp_path: Path) -> None:
         noca_mcp_registry_path=registry,
         cli=cli,
         mic_check_fn=lambda: (True, "mic ready"),
+        runtime_check_fn=lambda: (True, "cadence-gguf-host ready"),
         port_check_fn=lambda _host, _port: True,
     )
 
@@ -421,11 +677,54 @@ async def test_run_doctor_healthy(tmp_path: Path) -> None:
     assert set(by_name.keys()) == {
         "microphone",
         "model_weights",
+        "asr_runtime",
         "noca_cli",
         "loopback_port",
         "noca_mcp_registry",
     }
     assert all(check.ok and not check.fixed for check in report.checks)
+
+
+async def test_run_doctor_missing_supporting_files_fails(tmp_path: Path) -> None:
+    settings = Settings(model_cache_dir=tmp_path / "cache", model_variant="nano-q3-mlx")
+    spec = MODEL_SPECS["nano-q3-mlx"]
+    model_dir = settings.model_cache_dir / spec.variant
+    model_dir.mkdir(parents=True)
+    (model_dir / spec.filename).write_bytes(b"weights")
+    omitted = {"tokenizer.json", "chat_template.jinja"}
+    for filename in spec.supporting_files:
+        if filename not in omitted:
+            (model_dir / filename).write_bytes(b"ok")
+    registry = _write_valid_registry(tmp_path / "servers.yaml")
+
+    report = await run_doctor(
+        settings,
+        noca_mcp_registry_path=registry,
+        cli=_FakeCLI(),
+        mic_check_fn=lambda: (True, "mic ready"),
+        runtime_check_fn=lambda: (True, "mlx ready"),
+        port_check_fn=lambda _host, _port: True,
+    )
+
+    assert report.all_ok is False
+    by_name = {check.name: check for check in report.checks}
+    model_check = by_name["model_weights"]
+    assert model_check.ok is False
+    assert "tokenizer.json" in model_check.detail
+    assert "chat_template.jinja" in model_check.detail
+    assert "config.json" not in model_check.detail
+
+    for filename in omitted:
+        (model_dir / filename).write_bytes(b"ok")
+    healthy = await run_doctor(
+        settings,
+        noca_mcp_registry_path=registry,
+        cli=_FakeCLI(),
+        mic_check_fn=lambda: (True, "mic ready"),
+        runtime_check_fn=lambda: (True, "mlx ready"),
+        port_check_fn=lambda _host, _port: True,
+    )
+    assert healthy.all_ok is True
 
 
 @pytest.mark.parametrize(
@@ -441,7 +740,39 @@ async def test_run_doctor_healthy(tmp_path: Path) -> None:
             {"servers": {"voice-ingress": {"execution_host": "host", "args": ["other"]}}}
         ),
         yaml.safe_dump(
+            {
+                "servers": {
+                    "voice-ingress": {
+                        "execution_host": "host",
+                        "args": ["other", "mcp-serve"],
+                    }
+                }
+            }
+        ),
+        yaml.safe_dump(
             {"servers": {"voice-ingress": {"execution_host": "host", "args": "mcp-serve"}}}
+        ),
+        yaml.safe_dump(
+            {
+                "servers": {
+                    "voice-ingress": {
+                        "command": "/home/alice/.cache/uv/archive-v0/abc/bin/noca-voice",
+                        "execution_host": "host",
+                        "args": ["mcp-serve"],
+                    }
+                }
+            }
+        ),
+        yaml.safe_dump(
+            {
+                "servers": {
+                    "voice-ingress": {
+                        "command": "/tmp/uvx-ephemeral/bin/noca-voice",
+                        "execution_host": "host",
+                        "args": ["mcp-serve"],
+                    }
+                }
+            }
         ),
     ],
 )
@@ -464,6 +795,7 @@ async def test_run_doctor_detects_broken_mcp_registry(
         noca_mcp_registry_path=registry,
         cli=_FakeCLI(),
         mic_check_fn=lambda: (True, "mic ready"),
+        runtime_check_fn=lambda: (True, "ok"),
         port_check_fn=lambda _host, _port: True,
     )
 
@@ -471,6 +803,9 @@ async def test_run_doctor_detects_broken_mcp_registry(
     by_name = {check.name: check for check in report.checks}
     assert by_name["noca_mcp_registry"].ok is False
     assert by_name["noca_mcp_registry"].fixed is False
+    if content is not None and ("archive-v0" in content or "/tmp/" in content):
+        assert "ephemeral" in by_name["noca_mcp_registry"].detail
+        assert "doctor --fix" in by_name["noca_mcp_registry"].detail
 
 
 async def test_run_doctor_accepts_list_shaped_servers_yaml(tmp_path: Path) -> None:
@@ -487,8 +822,9 @@ async def test_run_doctor_accepts_list_shaped_servers_yaml(tmp_path: Path) -> No
                 "servers": [
                     {
                         "name": "voice-ingress",
+                        "command": "/opt/bin/uvx",
                         "execution_host": "host",
-                        "args": ["mcp-serve"],
+                        "args": ["noca-voice", "mcp-serve"],
                     }
                 ]
             }
@@ -501,10 +837,68 @@ async def test_run_doctor_accepts_list_shaped_servers_yaml(tmp_path: Path) -> No
         noca_mcp_registry_path=registry,
         cli=_FakeCLI(),
         mic_check_fn=lambda: (True, "mic ready"),
+        runtime_check_fn=lambda: (True, "ok"),
         port_check_fn=lambda _host, _port: True,
     )
 
     assert report.all_ok is True
+
+
+async def test_run_doctor_asr_runtime_mock_and_injected(tmp_path: Path) -> None:
+    spec = MODEL_SPECS["nano-q3-gguf"]
+    cache_dir = tmp_path / "cache"
+    weight_path = cache_dir / spec.variant / spec.filename
+    weight_path.parent.mkdir(parents=True)
+    weight_path.write_bytes(b"ok")
+    registry = _write_valid_registry(tmp_path / "servers.yaml")
+
+    mock_settings = Settings(
+        model_cache_dir=cache_dir,
+        model_variant="nano-q3-gguf",
+        backend="mock",
+    )
+    mock_report = await run_doctor(
+        mock_settings,
+        noca_mcp_registry_path=registry,
+        cli=_FakeCLI(),
+        mic_check_fn=lambda: (True, "mic ready"),
+        port_check_fn=lambda _host, _port: True,
+    )
+    assert mock_report.all_ok is True
+    mock_rt = {check.name: check for check in mock_report.checks}["asr_runtime"]
+    assert mock_rt.ok is True
+    assert "mock" in mock_rt.detail.lower()
+
+    real_settings = Settings(
+        model_cache_dir=cache_dir,
+        model_variant="nano-q3-gguf",
+        backend="cadence_local",
+    )
+    fail_report = await run_doctor(
+        real_settings,
+        noca_mcp_registry_path=registry,
+        cli=_FakeCLI(),
+        mic_check_fn=lambda: (True, "mic ready"),
+        runtime_check_fn=lambda: (False, "install cadence-gguf-host"),
+        port_check_fn=lambda _host, _port: True,
+    )
+    assert fail_report.all_ok is False
+    fail_rt = {check.name: check for check in fail_report.checks}["asr_runtime"]
+    assert fail_rt.ok is False
+    assert fail_rt.detail == "install cadence-gguf-host"
+
+    pass_report = await run_doctor(
+        real_settings,
+        noca_mcp_registry_path=registry,
+        cli=_FakeCLI(),
+        mic_check_fn=lambda: (True, "mic ready"),
+        runtime_check_fn=lambda: (True, "cadence-gguf-host found"),
+        port_check_fn=lambda _host, _port: True,
+    )
+    assert pass_report.all_ok is True
+    pass_rt = {check.name: check for check in pass_report.checks}["asr_runtime"]
+    assert pass_rt.ok is True
+    assert pass_rt.detail == "cadence-gguf-host found"
 
 
 async def test_run_doctor_fix_repairs_missing_mcp_registration(tmp_path: Path) -> None:
@@ -524,6 +918,7 @@ async def test_run_doctor_fix_repairs_missing_mcp_registration(tmp_path: Path) -
         noca_mcp_registry_path=tmp_path / "missing-servers.yaml",
         cli=cli,
         mic_check_fn=lambda: (True, "mic ready"),
+        runtime_check_fn=lambda: (True, "ok"),
         port_check_fn=lambda _host, _port: True,
         skill_dir=skill_dir,
         executable_path="/usr/bin/noca-voice",
@@ -543,6 +938,73 @@ async def test_run_doctor_fix_repairs_missing_mcp_registration(tmp_path: Path) -
     ]
 
 
+async def test_run_doctor_fix_uses_resolve_mcp_command_and_idempotent_skill_upload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(model_cache_dir=tmp_path / "cache", model_variant="nano-q3-gguf")
+    spec = MODEL_SPECS["nano-q3-gguf"]
+    weight_path = settings.model_cache_dir / spec.variant / spec.filename
+    weight_path.parent.mkdir(parents=True)
+    weight_path.write_bytes(b"ok")
+    skill_dir = tmp_path / "skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("---\nname: noca-voice-ingress\n---\n", encoding="utf-8")
+
+    def fake_which(name: str) -> str | None:
+        if name == "noca-voice":
+            return "/home/alice/.cache/uv/archive-v0/xyz/bin/noca-voice"
+        if name == "uvx":
+            return "/opt/bin/uvx"
+        return None
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+
+    cli_exists = _FakeCLI(
+        sandboxes=[_FakeSandbox("auto-sbx")],
+        skill_upload_error=RuntimeError("skill destination already exists"),
+    )
+    report = await run_doctor(
+        settings,
+        fix=True,
+        noca_mcp_registry_path=tmp_path / "missing-servers.yaml",
+        cli=cli_exists,
+        mic_check_fn=lambda: (True, "mic ready"),
+        runtime_check_fn=lambda: (True, "ok"),
+        port_check_fn=lambda _host, _port: True,
+        skill_dir=skill_dir,
+    )
+
+    assert report.all_ok is True
+    mcp_check = {check.name: check for check in report.checks}["noca_mcp_registry"]
+    assert mcp_check.fixed is True
+    assert "kept existing" in mcp_check.detail
+    assert "uv tool install noca-voice" in mcp_check.detail
+    mcp_add_kwargs = cli_exists.calls[2][2]
+    assert mcp_add_kwargs["command"] == "/opt/bin/uvx"
+    assert mcp_add_kwargs["args"] == ("noca-voice", "mcp-serve")
+
+    cli_perm = _FakeCLI(
+        sandboxes=[_FakeSandbox("auto-sbx")],
+        skill_upload_error=RuntimeError("permission denied"),
+    )
+    fail_report = await run_doctor(
+        settings,
+        fix=True,
+        noca_mcp_registry_path=tmp_path / "missing-servers.yaml",
+        cli=cli_perm,
+        mic_check_fn=lambda: (True, "mic ready"),
+        runtime_check_fn=lambda: (True, "ok"),
+        port_check_fn=lambda _host, _port: True,
+        skill_dir=skill_dir,
+    )
+    assert fail_report.all_ok is False
+    fail_check = {check.name: check for check in fail_report.checks}["noca_mcp_registry"]
+    assert fail_check.ok is False
+    assert fail_check.fixed is False
+    assert "permission denied" in fail_check.detail
+
+
 async def test_run_doctor_reports_failures_and_failed_fix(tmp_path: Path) -> None:
     settings = Settings(model_cache_dir=tmp_path / "empty-cache", model_variant="nano-q3-gguf")
     cli = _FakeCLI(fail_version=True, fail_mcp_add=True)
@@ -554,6 +1016,7 @@ async def test_run_doctor_reports_failures_and_failed_fix(tmp_path: Path) -> Non
         noca_mcp_registry_path=tmp_path / "missing.yaml",
         cli=cli,
         mic_check_fn=lambda: (False, "no mic"),
+        runtime_check_fn=lambda: (False, "no runtime"),
         port_check_fn=lambda _host, _port: False,
     )
 
@@ -561,6 +1024,7 @@ async def test_run_doctor_reports_failures_and_failed_fix(tmp_path: Path) -> Non
     by_name = {check.name: check for check in report.checks}
     assert by_name["microphone"].ok is False
     assert by_name["model_weights"].ok is False
+    assert by_name["asr_runtime"].ok is False
     assert by_name["noca_cli"].ok is False
     assert by_name["loopback_port"].ok is False
     assert by_name["noca_mcp_registry"].ok is False
@@ -634,6 +1098,44 @@ def test_service_render_and_install_uninstall_linux(tmp_path: Path) -> None:
 
     _, removed_again = uninstall_service(platform_name="linux", home_dir=tmp_path)
     assert removed_again is False
+
+
+def test_service_resolve_command_and_install_with_ephemeral_uvx(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_which_ephemeral(name: str) -> str | None:
+        if name == "noca-voice":
+            return "/home/alice/.cache/uv/archive-v0/xyz/bin/noca-voice"
+        if name == "uvx":
+            return "/usr/local/bin/uvx"
+        return None
+
+    monkeypatch.setattr(shutil, "which", fake_which_ephemeral)
+    assert resolve_service_command() == ("/usr/local/bin/uvx", ("noca-voice", "daemon"))
+    assert resolve_service_command(args=("daemon", "--port", "9000")) == (
+        "/usr/local/bin/uvx",
+        ("noca-voice", "daemon", "--port", "9000"),
+    )
+
+    plist_path = install_service(platform_name="darwin", home_dir=tmp_path)
+    loaded = plistlib.loads(plist_path.read_bytes())
+    assert loaded["ProgramArguments"] == ["/usr/local/bin/uvx", "noca-voice", "daemon"]
+
+    unit_path = install_service(platform_name="linux", home_dir=tmp_path)
+    assert "ExecStart=/usr/local/bin/uvx noca-voice daemon" in unit_path.read_text(encoding="utf-8")
+
+    assert resolve_service_command(executable="/custom/noca-voice") == (
+        "/custom/noca-voice",
+        ("daemon",),
+    )
+
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: "/home/alice/.local/bin/noca-voice" if name == "noca-voice" else None,
+    )
+    assert resolve_service_command() == ("/home/alice/.local/bin/noca-voice", ("daemon",))
 
 
 def test_service_unsupported_platform_raises(tmp_path: Path) -> None:

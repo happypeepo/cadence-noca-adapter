@@ -13,6 +13,8 @@ import pytest
 
 from noca_voice.bridge import (
     ApprovalLoop,
+    BargeInHandler,
+    BargeInLoop,
     CommandResult,
     NocaCLI,
     PendingFeedback,
@@ -413,3 +415,191 @@ async def test_approval_loop_stop_event_and_max_polls() -> None:
     stop_event.set()
     assert await loop.run("box", "t1", stop_event=stop_event) == []
     assert len(runner.calls) == 2
+
+
+def test_barge_in_loop_rejects_negative_idle_backoff() -> None:
+    runner = FakeRunner([])
+    handler = BargeInHandler(NocaCLI(runner=runner))
+
+    async def _listen() -> TranscriptResult:
+        return _tr("")
+
+    with pytest.raises(ValueError, match="idle_backoff_s"):
+        BargeInLoop(handler, _listen, idle_backoff_s=-0.1)
+
+
+async def test_barge_in_loop_stop_terminates_and_calls_task_stop() -> None:
+    runner = FakeRunner([_json_result({"ok": True})])
+    events: list[tuple[VoiceEventType, dict[str, Any]]] = []
+    handler = BargeInHandler(
+        NocaCLI(runner=runner),
+        on_event=lambda ev, data: events.append((ev, data)),
+    )
+    responses = [_tr("Stop!"), _tr("pause")]
+    sleeps: list[float] = []
+
+    async def _listen() -> TranscriptResult:
+        return responses.pop(0)
+
+    async def _sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    loop = BargeInLoop(handler, _listen, idle_backoff_s=0.05, sleep_fn=_sleep)
+    actions = await loop.run("box", "t-1")
+
+    assert actions == ["stop"]
+    assert responses == [_tr("pause")]
+    assert sleeps == []
+    assert runner.calls == [
+        ("noca", "task", "stop", "--sandbox", "box", "--task-id", "t-1", "--output", "json")
+    ]
+    assert events == [
+        (
+            "barge_in",
+            {"sandbox": "box", "task_id": "t-1", "action": "stop", "transcript": "Stop!"},
+        )
+    ]
+
+
+async def test_barge_in_loop_pause_records_and_continues() -> None:
+    runner = FakeRunner([_json_result({"ok": True}), _json_result({"ok": True})])
+    events: list[tuple[VoiceEventType, dict[str, Any]]] = []
+    handler = BargeInHandler(
+        NocaCLI(runner=runner),
+        on_event=lambda ev, data: events.append((ev, data)),
+    )
+    responses = [_tr("pause"), _tr("halt")]
+    sleeps: list[float] = []
+
+    async def _listen() -> TranscriptResult:
+        return responses.pop(0)
+
+    async def _sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    loop = BargeInLoop(handler, _listen, idle_backoff_s=0.05, sleep_fn=_sleep)
+    actions = await loop.run("box", "t-2")
+
+    assert actions == ["pause", "stop"]
+    assert sleeps == []
+    assert runner.calls == [
+        ("noca", "task", "pause", "--sandbox", "box", "--task-id", "t-2", "--output", "json"),
+        ("noca", "task", "stop", "--sandbox", "box", "--task-id", "t-2", "--output", "json"),
+    ]
+    assert [data["action"] for _, data in events] == ["pause", "stop"]
+
+
+async def test_barge_in_loop_ignores_prose_blank_and_timeout_with_backoff() -> None:
+    runner = FakeRunner([])
+    events: list[tuple[VoiceEventType, dict[str, Any]]] = []
+    handler = BargeInHandler(
+        NocaCLI(runner=runner),
+        on_event=lambda ev, data: events.append((ev, data)),
+    )
+    responses = [
+        _tr("please stop the build"),
+        _tr("   "),
+        _tr("stop", timed_out=True),
+    ]
+    sleeps: list[float] = []
+
+    async def _listen() -> TranscriptResult:
+        return responses.pop(0)
+
+    async def _sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    loop = BargeInLoop(handler, _listen, idle_backoff_s=0.07, sleep_fn=_sleep)
+    actions = await loop.run("box", "t-3", max_iterations=3)
+
+    assert actions == []
+    assert runner.calls == []
+    assert events == []
+    assert sleeps == [0.07, 0.07]
+
+
+async def test_barge_in_loop_mic_lock_prevents_concurrent_capture() -> None:
+    runner = FakeRunner([])
+    handler = BargeInHandler(NocaCLI(runner=runner))
+    mic_lock = asyncio.Lock()
+    active = 0
+    max_active = 0
+    first_entered = asyncio.Event()
+
+    async def _listen() -> TranscriptResult:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        first_entered.set()
+        try:
+            await asyncio.sleep(0.02)
+            return _tr("")
+        finally:
+            active -= 1
+
+    async def _competitor() -> None:
+        nonlocal active, max_active
+        await first_entered.wait()
+        async with mic_lock:
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                await asyncio.sleep(0.02)
+            finally:
+                active -= 1
+
+    async def _noop_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    loop = BargeInLoop(handler, _listen, mic_lock=mic_lock, sleep_fn=_noop_sleep)
+    actions, _ = await asyncio.gather(loop.run("box", "t-4", max_iterations=2), _competitor())
+
+    assert actions == []
+    assert max_active == 1
+
+
+async def test_barge_in_loop_stop_event_and_cancellation() -> None:
+    runner = FakeRunner([])
+    handler = BargeInHandler(NocaCLI(runner=runner))
+    calls = 0
+
+    async def _fail_if_called() -> TranscriptResult:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("listen_fn must not run when stop_event is set")
+
+    stop_event = asyncio.Event()
+    stop_event.set()
+    loop = BargeInLoop(handler, _fail_if_called)
+    assert await loop.run("box", "t-5", stop_event=stop_event) == []
+    assert calls == 0
+
+    # Stop event toggled during capture halts loop before sleeping.
+    running_stop = asyncio.Event()
+    sleeps: list[float] = []
+
+    async def _listen_then_stop() -> TranscriptResult:
+        running_stop.set()
+        return _tr("")
+
+    async def _sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    loop2 = BargeInLoop(handler, _listen_then_stop, sleep_fn=_sleep)
+    assert await loop2.run("box", "t-5", stop_event=running_stop) == []
+    assert sleeps == []
+
+    # CancelledError propagates cleanly without being swallowed.
+    entered = asyncio.Event()
+    never = asyncio.Event()
+
+    async def _block() -> TranscriptResult:
+        entered.set()
+        await never.wait()
+        return _tr("")
+
+    task = asyncio.create_task(BargeInLoop(handler, _block).run("box", "t-5"))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

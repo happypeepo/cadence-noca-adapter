@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import socket
 from collections.abc import Callable
 from pathlib import Path
@@ -13,14 +14,22 @@ from pydantic import BaseModel
 from noca_voice.config import Settings, load_settings, resolve_model_spec
 from noca_voice.devex.init import (
     BM25_MCP_SUMMARY,
+    _is_already_exists_error,
     extract_sandbox_name,
-    resolve_executable_path,
+    is_ephemeral_uvx_path,
+    resolve_mcp_command,
     resolve_skill_dir,
 )
 
 DEFAULT_NOCA_MCP_REGISTRY_PATH = Path("~/.noca/mcp/servers.yaml")
 _SERVER_NAME = "voice-ingress"
 _REQUIRED_ARG = "mcp-serve"
+_VALID_ARGS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        (_REQUIRED_ARG,),
+        ("noca-voice", _REQUIRED_ARG),
+    }
+)
 
 
 class CheckResult(BaseModel):
@@ -47,6 +56,21 @@ def _default_mic_check() -> tuple[bool, str]:
     from noca_voice.core.audio import check_microphone_access
 
     return check_microphone_access()
+
+
+def _default_runtime_check(settings: Settings) -> tuple[bool, str]:
+    if settings.backend == "mock":
+        return True, "Mock backend configured (no local ASR runtime required)"
+    try:
+        module = importlib.import_module("noca_voice.core.cadence_runtime")
+    except ImportError as exc:
+        return False, f"Cadence runtime module unavailable: {exc}"
+    ok, detail = module.detect_available_runtime(
+        resolve_model_spec(settings.model_variant),
+        mlx_host_bin=settings.cadence_mlx_host_bin,
+        gguf_host_bin=settings.cadence_gguf_host_bin,
+    )
+    return bool(ok), str(detail)
 
 
 def _default_noca_cli() -> Any:
@@ -116,10 +140,18 @@ def _check_mcp_registry(registry_path: Path) -> tuple[bool, str]:
         )
 
     args = entry.get("args")
-    if not isinstance(args, (list, tuple)) or _REQUIRED_ARG not in args:
+    if not isinstance(args, (list, tuple)) or tuple(args) not in _VALID_ARGS:
         return (
             False,
-            f"'{_SERVER_NAME}' args {args!r} do not include '{_REQUIRED_ARG}'",
+            f"'{_SERVER_NAME}' args {args!r} must be ['mcp-serve'] or ['noca-voice', 'mcp-serve']",
+        )
+
+    command = entry.get("command")
+    if isinstance(command, str) and is_ephemeral_uvx_path(command):
+        return (
+            False,
+            f"'{_SERVER_NAME}' uses ephemeral uvx path '{command}'; "
+            "run 'noca-voice doctor --fix' or 'uv tool install noca-voice'",
         )
 
     return (
@@ -132,27 +164,39 @@ def _check_model_weights(settings: Settings) -> CheckResult:
     spec = resolve_model_spec(settings.model_variant)
     model_dir = settings.model_cache_dir / spec.variant
     weight_path = model_dir / spec.filename
-    if model_dir.is_dir() and weight_path.is_file():
-        return CheckResult(
-            name="model_weights",
-            ok=True,
-            detail=f"Found {spec.variant} weights at {weight_path}",
-        )
-    if model_dir.is_dir():
+    if not model_dir.is_dir():
         return CheckResult(
             name="model_weights",
             ok=False,
             detail=(
-                f"Model directory exists at {model_dir} but weight file "
-                f"{spec.filename} is missing (run 'noca-voice init')"
+                f"Model cache directory {model_dir} and weights {spec.filename} "
+                "are missing (run 'noca-voice init')"
             ),
         )
+
+    missing: list[str] = []
+    if not weight_path.is_file():
+        missing.append(spec.filename)
+    for filename in spec.supporting_files:
+        if not (model_dir / filename).is_file():
+            missing.append(filename)
+
+    if not missing:
+        support_count = len(spec.supporting_files)
+        detail = (
+            f"Found {spec.variant} weights at {weight_path} (+{support_count} supporting files)"
+            if support_count
+            else f"Found {spec.variant} weights at {weight_path}"
+        )
+        return CheckResult(name="model_weights", ok=True, detail=detail)
+
+    missing_list = ", ".join(missing)
     return CheckResult(
         name="model_weights",
         ok=False,
         detail=(
-            f"Model cache directory {model_dir} and weights {spec.filename} "
-            "are missing (run 'noca-voice init')"
+            f"Model directory {model_dir} is missing required file(s): "
+            f"{missing_list} (run 'noca-voice init')"
         ),
     )
 
@@ -165,6 +209,7 @@ async def run_doctor(
     noca_mcp_registry_path: Path | None = None,
     cli: Any | None = None,
     mic_check_fn: Callable[[], tuple[bool, str]] | None = None,
+    runtime_check_fn: Callable[[], tuple[bool, str]] | None = None,
     port_check_fn: Callable[[str, int], bool] | None = None,
     skill_dir: Path | None = None,
     executable_path: str | None = None,
@@ -178,10 +223,17 @@ async def run_doctor(
     mic_ok, mic_detail = check_mic()
     checks.append(CheckResult(name="microphone", ok=mic_ok, detail=mic_detail))
 
-    # 2. Model cache directory and weights.
+    # 2. Model cache directory, weights, and supporting files.
     checks.append(_check_model_weights(cfg))
 
-    # 3. NOCA CLI binary and version.
+    # 3. Local ASR runtime availability.
+    if runtime_check_fn is not None:
+        rt_ok, rt_detail = runtime_check_fn()
+    else:
+        rt_ok, rt_detail = _default_runtime_check(cfg)
+    checks.append(CheckResult(name="asr_runtime", ok=rt_ok, detail=rt_detail))
+
+    # 4. NOCA CLI binary and version.
     resolved_cli = cli if cli is not None else _default_noca_cli()
     try:
         version_text = await resolved_cli.version()
@@ -201,7 +253,7 @@ async def run_doctor(
             )
         )
 
-    # 4. Loopback host:port status.
+    # 5. Loopback host:port status.
     if port_check_fn is not None:
         port_ok = port_check_fn(cfg.host, cfg.port)
         port_detail = (
@@ -213,7 +265,7 @@ async def run_doctor(
         port_ok, port_detail = _probe_loopback_port(cfg.host, cfg.port)
     checks.append(CheckResult(name="loopback_port", ok=port_ok, detail=port_detail))
 
-    # 5. ~/.noca/mcp/servers.yaml registration (+ optional auto-repair).
+    # 6. ~/.noca/mcp/servers.yaml registration (+ optional auto-repair).
     registry_path = (
         noca_mcp_registry_path
         if noca_mcp_registry_path is not None
@@ -230,11 +282,11 @@ async def run_doctor(
                 if sandboxes:
                     resolved_sandbox = extract_sandbox_name(sandboxes[0])
 
-            exe = executable_path if executable_path is not None else resolve_executable_path()
+            mcp_cmd, mcp_args, mcp_warning = resolve_mcp_command(executable_path)
             await resolved_cli.mcp_add(
                 _SERVER_NAME,
-                command=exe,
-                args=(_REQUIRED_ARG,),
+                command=mcp_cmd,
+                args=mcp_args,
                 summary=BM25_MCP_SUMMARY,
                 execution_host="host",
                 replace=True,
@@ -247,12 +299,23 @@ async def run_doctor(
                 await resolved_cli.mcp_check(_SERVER_NAME, sandbox=resolved_sandbox)
                 repaired_steps.append(f"mcp_check({resolved_sandbox})")
                 resolved_skill_dir = skill_dir if skill_dir is not None else resolve_skill_dir()
-                await resolved_cli.sandbox_skill_upload(resolved_sandbox, resolved_skill_dir)
-                repaired_steps.append(f"sandbox_skill_upload({resolved_sandbox})")
+                try:
+                    await resolved_cli.sandbox_skill_upload(resolved_sandbox, resolved_skill_dir)
+                except Exception as exc:
+                    if _is_already_exists_error(exc):
+                        repaired_steps.append(
+                            f"sandbox_skill_upload({resolved_sandbox}, kept existing)"
+                        )
+                    else:
+                        raise
+                else:
+                    repaired_steps.append(f"sandbox_skill_upload({resolved_sandbox})")
 
             mcp_ok = True
             mcp_fixed = True
             mcp_detail = f"Repaired '{_SERVER_NAME}' via {', '.join(repaired_steps)}"
+            if mcp_warning is not None:
+                mcp_detail = f"{mcp_detail}; {mcp_warning}"
         except Exception as exc:
             mcp_detail = f"{mcp_detail}; auto-fix failed: {exc}"
 

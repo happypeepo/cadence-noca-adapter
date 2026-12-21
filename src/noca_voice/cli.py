@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
 import typer
@@ -13,6 +14,7 @@ from rich.console import Console
 from rich.table import Table
 
 from noca_voice.bridge.approvals import ApprovalLoop
+from noca_voice.bridge.barge_in import BargeInHandler, BargeInLoop
 from noca_voice.bridge.noca_cli import NocaCLI
 from noca_voice.bridge.tts import TTSBackend
 from noca_voice.config import Settings, load_settings
@@ -24,7 +26,7 @@ from noca_voice.devex.test_mic import run_test_mic
 from noca_voice.sdk import listen_result
 from noca_voice.server.http import EventBus, create_app, run_http_server
 from noca_voice.server.mcp_server import run_mcp_stdio_server
-from noca_voice.types import TranscriptResult
+from noca_voice.types import TranscriptResult, VoiceEventType
 
 app = typer.Typer(
     name="noca-voice",
@@ -39,6 +41,7 @@ service_app = typer.Typer(
 app.add_typer(service_app, name="service")
 
 _console = Console()
+_VARIANT_HELP = "Model variant: auto, nano-q3-mlx, or nano-q3-gguf."
 
 
 def _load_cli_settings(
@@ -46,6 +49,8 @@ def _load_cli_settings(
     host: str | None = None,
     port: int | None = None,
     backend: str | None = None,
+    variant: str | None = None,
+    barge_in: bool | None = None,
 ) -> Settings:
     overrides: dict[str, Any] = {}
     if host is not None:
@@ -54,6 +59,10 @@ def _load_cli_settings(
         overrides["port"] = port
     if backend is not None:
         overrides["backend"] = backend
+    if variant is not None:
+        overrides["model_variant"] = variant
+    if barge_in is not None:
+        overrides["barge_in_enabled"] = barge_in
     try:
         return load_settings(**overrides)
     except ValidationError as exc:
@@ -66,6 +75,10 @@ async def _run_daemon(
     *,
     sandbox: str | None = None,
     task_id: str | None = None,
+    cli: NocaCLI | None = None,
+    listen_fn: Callable[[str], Awaitable[TranscriptResult]] | None = None,
+    barge_in_listen_fn: Callable[[], Awaitable[TranscriptResult]] | None = None,
+    server_factory: Callable[[Any, str, int], Any] | None = None,
 ) -> None:
     event_bus = EventBus()
     event_bus.attach_loop(asyncio.get_running_loop())
@@ -79,20 +92,29 @@ async def _run_daemon(
         engine_manager=engine_manager,
         event_bus=event_bus,
     )
-    config = uvicorn.Config(fastapi_app, host=settings.host, port=settings.port)
-    server = uvicorn.Server(config)
+    resolved_server_factory = server_factory or (
+        lambda app_instance, host, port: uvicorn.Server(
+            uvicorn.Config(app_instance, host=host, port=port)
+        )
+    )
+    server = resolved_server_factory(fastapi_app, settings.host, settings.port)
 
     stop_event = asyncio.Event()
+    mic_lock = asyncio.Lock()
     approval_task: asyncio.Task[Any] | None = None
+    barge_in_task: asyncio.Task[Any] | None = None
 
     if sandbox and task_id:
-        cli = NocaCLI()
+        resolved_cli = cli if cli is not None else NocaCLI()
         tts = TTSBackend(
             enabled=settings.tts_enabled,
             post_tts_cooldown_ms=settings.post_tts_cooldown_ms,
         )
 
-        async def _listen_for_approval(_prompt: str) -> TranscriptResult:
+        def _on_event(event: VoiceEventType, data: dict[str, Any]) -> None:
+            event_bus.emit_threadsafe(event, data)
+
+        async def _default_approval_listen(_prompt: str) -> TranscriptResult:
             return await asyncio.to_thread(
                 listen_result,
                 15,
@@ -101,22 +123,54 @@ async def _run_daemon(
                 engine_manager=engine_manager,
             )
 
+        base_approval_listen = listen_fn if listen_fn is not None else _default_approval_listen
+
+        async def _locked_approval_listen(prompt: str) -> TranscriptResult:
+            async with mic_lock:
+                return await base_approval_listen(prompt)
+
         loop = ApprovalLoop(
-            cli=cli,
-            listen_fn=_listen_for_approval,
+            cli=resolved_cli,
+            listen_fn=_locked_approval_listen,
             tts=tts,
-            on_event=lambda event, data: event_bus.emit_threadsafe(event, data),
+            on_event=_on_event,
         )
         approval_task = asyncio.create_task(loop.run(sandbox, task_id, stop_event=stop_event))
+
+        if settings.barge_in_enabled:
+
+            async def _default_barge_in_listen() -> TranscriptResult:
+                return await asyncio.to_thread(
+                    listen_result,
+                    5,
+                    False,
+                    settings=settings,
+                    engine_manager=engine_manager,
+                )
+
+            resolved_barge_in_listen = (
+                barge_in_listen_fn if barge_in_listen_fn is not None else _default_barge_in_listen
+            )
+            barge_in_handler = BargeInHandler(resolved_cli, on_event=_on_event)
+            barge_in_loop = BargeInLoop(
+                barge_in_handler,
+                resolved_barge_in_listen,
+                mic_lock=mic_lock,
+            )
+            barge_in_task = asyncio.create_task(
+                barge_in_loop.run(sandbox, task_id, stop_event=stop_event)
+            )
 
     try:
         await server.serve()
     finally:
         stop_event.set()
-        if approval_task is not None:
-            approval_task.cancel()
+        tasks = [task for task in (approval_task, barge_in_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
             with contextlib.suppress(asyncio.CancelledError):
-                await approval_task
+                await task
         engine_manager.unload()
 
 
@@ -134,9 +188,13 @@ def init_cmd(
         str | None,
         typer.Option("--backend", help="ASR backend: cadence_local or mock."),
     ] = None,
+    variant: Annotated[
+        str | None,
+        typer.Option("--variant", help=_VARIANT_HELP),
+    ] = None,
 ) -> None:
     """Bootstrap weights, mic check, host MCP registration, sync, skill upload, and check."""
-    settings = _load_cli_settings(backend=backend)
+    settings = _load_cli_settings(backend=backend, variant=variant)
     report = asyncio.run(run_init(settings, sandbox=sandbox, skip_download=skip_download))
     for step in report.steps:
         _console.print(f"• {step}")
@@ -165,9 +223,13 @@ def serve_cmd(
         str | None,
         typer.Option("--backend", help="ASR backend: cadence_local or mock."),
     ] = None,
+    variant: Annotated[
+        str | None,
+        typer.Option("--variant", help=_VARIANT_HELP),
+    ] = None,
 ) -> None:
     """Run the OpenAI-compatible loopback HTTP & SSE server."""
-    settings = _load_cli_settings(host=host, port=port, backend=backend)
+    settings = _load_cli_settings(host=host, port=port, backend=backend, variant=variant)
     run_http_server(settings)
 
 
@@ -177,9 +239,13 @@ def mcp_serve_cmd(
         str | None,
         typer.Option("--backend", help="ASR backend: cadence_local or mock."),
     ] = None,
+    variant: Annotated[
+        str | None,
+        typer.Option("--variant", help=_VARIANT_HELP),
+    ] = None,
 ) -> None:
     """Run the host-placed stdio MCP server (exposes voice_listen and voice_confirm)."""
-    settings = _load_cli_settings(backend=backend)
+    settings = _load_cli_settings(backend=backend, variant=variant)
     run_mcp_stdio_server(settings)
 
 
@@ -205,12 +271,29 @@ def daemon_cmd(
         str | None,
         typer.Option("--backend", help="ASR backend: cadence_local or mock."),
     ] = None,
+    variant: Annotated[
+        str | None,
+        typer.Option("--variant", help=_VARIANT_HELP),
+    ] = None,
+    barge_in: Annotated[
+        bool | None,
+        typer.Option(
+            "--barge-in/--no-barge-in",
+            help="Enable or disable live voice barge-in during daemon mode.",
+        ),
+    ] = None,
 ) -> None:
-    """Run the loopback HTTP/SSE daemon, optionally with concurrent NOCA approval polling."""
+    """Run the loopback HTTP/SSE daemon with optional NOCA approval polling and live barge-in."""
     if bool(sandbox) != bool(task_id):
         _console.print("[red]Provide both --sandbox and --task-id together, or neither.[/red]")
         raise typer.Exit(code=2)
-    settings = _load_cli_settings(host=host, port=port, backend=backend)
+    settings = _load_cli_settings(
+        host=host,
+        port=port,
+        backend=backend,
+        variant=variant,
+        barge_in=barge_in,
+    )
     asyncio.run(_run_daemon(settings, sandbox=sandbox, task_id=task_id))
 
 
@@ -224,9 +307,13 @@ def test_mic_cmd(
         str | None,
         typer.Option("--backend", help="ASR backend: cadence_local or mock."),
     ] = None,
+    variant: Annotated[
+        str | None,
+        typer.Option("--variant", help=_VARIANT_HELP),
+    ] = None,
 ) -> None:
     """Record audio with a live VU bar and print transcript, latency, and RSS."""
-    settings = _load_cli_settings(backend=backend)
+    settings = _load_cli_settings(backend=backend, variant=variant)
     run_test_mic(settings, duration_seconds=duration, console=_console)
 
 
@@ -240,9 +327,13 @@ def doctor_cmd(
         str | None,
         typer.Option("--sandbox", help="Optional sandbox name for repair checks."),
     ] = None,
+    variant: Annotated[
+        str | None,
+        typer.Option("--variant", help=_VARIANT_HELP),
+    ] = None,
 ) -> None:
     """Check microphone, model cache, noca binary, port 8091, and MCP registration."""
-    settings = _load_cli_settings()
+    settings = _load_cli_settings(variant=variant)
     report = asyncio.run(run_doctor(settings, fix=fix, sandbox=sandbox))
     table = Table(title="noca-voice doctor")
     table.add_column("Check")

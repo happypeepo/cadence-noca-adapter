@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from noca_voice.config import Settings, resolve_model_spec
 from noca_voice.core.audio import pcm_duration_ms, read_pcm_from_file
+from noca_voice.core.cadence_runtime import load_cadence_runtime
 from noca_voice.core.normalizer import normalize_dev_transcript
 from noca_voice.types import ASREngine, ModelSpec, TranscriptResult
 
@@ -84,13 +85,16 @@ class MockASREngine:
 
 
 class CadenceLocalEngine:
-    """Local Cadence ASR engine with injectable weight-loading and inference hooks."""
+    """Local 3-bit Cadence ASR engine supporting MLX and GGUF runtimes with injectable hooks."""
 
     def __init__(
         self,
-        model_variant: Literal["auto", "nano-q2-mlx", "nano-q3-gguf"] = "auto",
+        model_variant: Literal["auto", "nano-q3-mlx", "nano-q3-gguf"] = "auto",
         model_cache_dir: Path | None = None,
         *,
+        language: str = "en",
+        mlx_host_bin: Path | None = None,
+        gguf_host_bin: Path | None = None,
         weight_loader: Callable[[Path, ModelSpec], Any] | None = None,
         infer_fn: Callable[[Any, bytes], str] | None = None,
     ) -> None:
@@ -99,6 +103,9 @@ class CadenceLocalEngine:
             model_cache_dir if model_cache_dir is not None else Path("~/.cache/noca-voice")
         ).expanduser()
         self.model_dir: Path = self.model_cache_dir / self.spec.variant
+        self.language = language
+        self.mlx_host_bin = mlx_host_bin
+        self.gguf_host_bin = gguf_host_bin
         self._weight_loader = weight_loader
         self._infer_fn = infer_fn
         self._handle: Any = None
@@ -108,22 +115,16 @@ class CadenceLocalEngine:
         return self._handle is not None
 
     def _load_weights(self, model_dir: Path, spec: ModelSpec) -> Any:
-        # TODO: hook Cadence model weights
-        raise NotImplementedError(
-            f"Cadence weight loader is not yet hooked for {spec.variant} ({spec.repo_id}) "
-            f"in {model_dir}. Install the MLX runtime for nano-q2-mlx (Apple Silicon) or "
-            "GGUF runtime for nano-q3-gguf (Linux/Windows/Intel), place "
-            f"{spec.filename} in {model_dir}, and provide weight_loader/infer_fn or implement "
-            "_load_weights/_infer_pcm."
+        return load_cadence_runtime(
+            model_dir,
+            spec,
+            language=self.language,
+            mlx_host_bin=self.mlx_host_bin,
+            gguf_host_bin=self.gguf_host_bin,
         )
 
     def _infer_pcm(self, handle: Any, pcm_16k_mono: bytes) -> str:
-        # TODO: hook Cadence model weights
-        del handle, pcm_16k_mono
-        raise NotImplementedError(
-            f"Cadence PCM inference is not yet hooked for {self.spec.variant} "
-            f"({self.spec.repo_id}). Provide infer_fn or implement _infer_pcm."
-        )
+        return str(handle.transcribe(pcm_16k_mono, language=self.language))
 
     def load(self) -> None:
         if self._handle is not None:
@@ -136,8 +137,16 @@ class CadenceLocalEngine:
     def unload(self) -> None:
         if self._handle is None:
             return
-        self._handle = None
-        gc.collect()
+        handle = self._handle
+        try:
+            close_fn = getattr(handle, "close", None)
+            if callable(close_fn):
+                close_fn()
+        except Exception:
+            logger.exception("Error closing Cadence runtime handle during unload")
+        finally:
+            self._handle = None
+            gc.collect()
 
     def transcribe_pcm(self, pcm_16k_mono: bytes) -> TranscriptResult:
         if self._handle is None:
@@ -323,6 +332,9 @@ def build_engine_manager(
         engine = CadenceLocalEngine(
             model_variant=settings.model_variant,
             model_cache_dir=settings.model_cache_dir,
+            language=settings.language,
+            mlx_host_bin=settings.cadence_mlx_host_bin,
+            gguf_host_bin=settings.cadence_gguf_host_bin,
         )
     return EngineManager(
         engine,

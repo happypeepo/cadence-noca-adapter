@@ -1,4 +1,4 @@
-"""Frozen zero-config settings and Cadence model weight catalog."""
+"""Frozen zero-config settings and 3-bit Cadence model weight catalog."""
 
 from __future__ import annotations
 
@@ -23,26 +23,37 @@ DEFAULT_CONFIG_PATH = Path("~/.config/noca-voice/config.toml")
 _CONFIG_ENV_VAR = "NOCA_VOICE_CONFIG_FILE"
 
 MODEL_SPECS: dict[str, ModelSpec] = {
-    "nano-q2-mlx": ModelSpec(
-        variant="nano-q2-mlx",
-        repo_id="happypeepo/cohere-transcribe-2.0-nano-2bit",
+    "nano-q3-mlx": ModelSpec(
+        variant="nano-q3-mlx",
+        repo_id="happypeepo/cohere-transcribe-2.0-nano-3bit",
         filename="model.safetensors",
         url=(
-            "https://huggingface.co/happypeepo/cohere-transcribe-2.0-nano-2bit"
+            "https://huggingface.co/happypeepo/cohere-transcribe-2.0-nano-3bit"
             "/resolve/main/model.safetensors"
         ),
-        sha256="063096001c9e062c8541582aaece8479ea94845d497c638133061ebd6ae1f802",
-        size_bytes=189518305,
-        license="Apache-2.0",
-        supporting_files=(
-            "config.json",
-            "generation_config.json",
-            "processor_config.json",
-            "tokenizer.json",
-            "tokenizer_config.json",
-            "special_tokens_map.json",
-            "chat_template.jinja",
-        ),
+        sha256="26eb9715c85af4138a426fa08010ba0635a18ed835710568f6d6b343d5daa598",
+        size_bytes=217613190,
+        license="PolyForm-Noncommercial-1.0.0 (upstream CohereLabs base: Apache-2.0)",
+        cache_limit_mb=12,
+        supporting_files={
+            "config.json": "9ce461272937e681a3903784e0ff92a8cf2ba7feb526eda410ab2810cf072d89",
+            "generation_config.json": (
+                "66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4"
+            ),
+            "processor_config.json": (
+                "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773"
+            ),
+            "special_tokens_map.json": (
+                "d385b32b139031cd70ae6d5010b6ad47803e4e5e672418a8e2a10353eddb09bf"
+            ),
+            "tokenizer.json": "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5",
+            "tokenizer_config.json": (
+                "9acb489676f6933e83f121cb0974d1f055b283dca5b7bf7c99cc647c7942abc3"
+            ),
+            "chat_template.jinja": (
+                "54a355aeca36937a3152140f93316847497717c68bdcbd534ec0db154812746c"
+            ),
+        },
     ),
     "nano-q3-gguf": ModelSpec(
         variant="nano-q3-gguf",
@@ -60,19 +71,19 @@ MODEL_SPECS: dict[str, ModelSpec] = {
 
 
 def resolve_model_spec(
-    variant: Literal["auto", "nano-q2-mlx", "nano-q3-gguf"] = "auto",
+    variant: Literal["auto", "nano-q3-mlx", "nano-q3-gguf"] = "auto",
     *,
     system: str | None = None,
     machine: str | None = None,
 ) -> ModelSpec:
-    """Resolve the Cadence ASR model bundle for the current platform or explicit variant."""
+    """Resolve the 3-bit Cadence ASR model bundle for the current platform or explicit variant."""
     if variant != "auto":
         return MODEL_SPECS[variant]
 
     os_name = (system if system is not None else platform.system()).lower()
     arch = (machine if machine is not None else platform.machine()).lower()
     if os_name == "darwin" and arch in {"arm64", "aarch64"}:
-        return MODEL_SPECS["nano-q2-mlx"]
+        return MODEL_SPECS["nano-q3-mlx"]
     return MODEL_SPECS["nano-q3-gguf"]
 
 
@@ -124,7 +135,11 @@ class Settings(BaseSettings):
     idle_unload_seconds: int = Field(default=300, ge=0)
     model_cache_dir: Path = Path("~/.cache/noca-voice")
     backend: Literal["cadence_local", "mock"] = "cadence_local"
-    model_variant: Literal["auto", "nano-q2-mlx", "nano-q3-gguf"] = "auto"
+    model_variant: Literal["auto", "nano-q3-mlx", "nano-q3-gguf"] = "auto"
+    language: str = "en"
+    cadence_mlx_host_bin: Path | None = None
+    cadence_gguf_host_bin: Path | None = None
+    barge_in_enabled: bool = True
     tts_enabled: bool = True
     post_tts_cooldown_ms: int = Field(default=3000, ge=0)
     normalize_dev_terms: bool = True
@@ -154,6 +169,13 @@ class Settings(BaseSettings):
     @field_validator("model_cache_dir", mode="before")
     @classmethod
     def _expand_cache_dir(cls, value: Any) -> Path:
+        return Path(str(value)).expanduser()
+
+    @field_validator("cadence_mlx_host_bin", "cadence_gguf_host_bin", mode="before")
+    @classmethod
+    def _expand_optional_bin_path(cls, value: Any) -> Path | None:
+        if value is None or value == "":
+            return None
         return Path(str(value)).expanduser()
 
     @classmethod

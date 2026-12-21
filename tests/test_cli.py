@@ -111,3 +111,244 @@ async def test_create_app_default_mock_backend_end_to_end() -> None:
         health_after = await client.get("/health")
         assert health_after.status_code == 200
         assert health_after.json()["model_loaded"] is False
+
+
+@pytest.mark.parametrize("variant", ["nano-q3-mlx", "nano-q3-gguf"])
+def test_cli_variant_accepted_across_commands(variant: str) -> None:
+    with patch("noca_voice.cli.run_http_server") as mock_serve:
+        res_serve = runner.invoke(app, ["serve", "--variant", variant])
+    assert res_serve.exit_code == 0
+    assert mock_serve.call_args.args[0].model_variant == variant
+
+    with patch("noca_voice.cli.run_mcp_stdio_server") as mock_mcp:
+        res_mcp = runner.invoke(app, ["mcp-serve", "--variant", variant])
+    assert res_mcp.exit_code == 0
+    assert mock_mcp.call_args.args[0].model_variant == variant
+
+    with patch("noca_voice.cli.run_test_mic") as mock_mic:
+        res_mic = runner.invoke(app, ["test-mic", "--variant", variant])
+    assert res_mic.exit_code == 0
+    assert mock_mic.call_args.args[0].model_variant == variant
+
+    ok_report = DoctorReport(checks=[CheckResult(name="mic", ok=True, detail="ready")])
+    with patch("noca_voice.cli.run_doctor", new=AsyncMock(return_value=ok_report)) as mock_doc:
+        res_doc = runner.invoke(app, ["doctor", "--variant", variant])
+    assert res_doc.exit_code == 0
+    assert mock_doc.call_args.args[0].model_variant == variant
+
+    with patch("noca_voice.cli.run_init", new=AsyncMock()) as mock_init:
+        mock_init.return_value.steps = []
+        mock_init.return_value.mic_ok = True
+        mock_init.return_value.mic_detail = "ok"
+        mock_init.return_value.model_path = Path("/tmp/model")
+        mock_init.return_value.mcp_added = True
+        mock_init.return_value.mcp_synced = True
+        mock_init.return_value.mcp_checked = True
+        mock_init.return_value.skill_uploaded = True
+        res_init = runner.invoke(app, ["init", "--variant", variant])
+    assert res_init.exit_code == 0
+    assert mock_init.call_args.args[0].model_variant == variant
+
+    with patch("noca_voice.cli._run_daemon", new=AsyncMock()) as mock_daemon:
+        res_daemon = runner.invoke(app, ["daemon", "--variant", variant])
+    assert res_daemon.exit_code == 0
+    assert mock_daemon.call_args.args[0].model_variant == variant
+
+
+@pytest.mark.parametrize("subcmd", ["init", "serve", "mcp-serve", "daemon", "test-mic", "doctor"])
+def test_cli_rejects_invalid_variant(subcmd: str) -> None:
+    res = runner.invoke(app, [subcmd, "--variant", "nano-q2-mlx"])
+    assert res.exit_code == 2
+
+
+def test_cli_daemon_barge_in_flag() -> None:
+    with patch("noca_voice.cli._run_daemon", new=AsyncMock()) as mock_daemon:
+        res_off = runner.invoke(app, ["daemon", "--no-barge-in"])
+    assert res_off.exit_code == 0
+    assert mock_daemon.call_args.args[0].barge_in_enabled is False
+
+    with patch("noca_voice.cli._run_daemon", new=AsyncMock()) as mock_daemon_on:
+        res_on = runner.invoke(app, ["daemon", "--barge-in"])
+    assert res_on.exit_code == 0
+    assert mock_daemon_on.call_args.args[0].barge_in_enabled is True
+
+
+@pytest.mark.asyncio
+async def test_run_daemon_runs_approval_and_barge_in_on_shared_event_bus() -> None:
+    import asyncio
+    import json
+    from collections.abc import Sequence
+    from typing import Any
+
+    from noca_voice.bridge.noca_cli import CommandResult, NocaCLI
+    from noca_voice.cli import _run_daemon
+
+    class _DaemonRunner:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, ...]] = []
+            self._pending_served = False
+
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            timeout: float | None = None,
+        ) -> CommandResult:
+            cmd = tuple(str(part) for part in argv)
+            self.calls.append(cmd)
+            if cmd[:3] == ("noca", "task", "status"):
+                if not self._pending_served:
+                    self._pending_served = True
+                    payload: dict[str, Any] = {
+                        "state": "awaiting_feedback",
+                        "pending_feedback": [
+                            {
+                                "request_id": "req-1",
+                                "tool_name": "run_shell",
+                                "arguments": {"cmd": "echo ok"},
+                            }
+                        ],
+                    }
+                else:
+                    payload = {"state": "running"}
+                return CommandResult(
+                    command=cmd,
+                    returncode=0,
+                    stdout=json.dumps(payload),
+                    stderr="",
+                )
+            return CommandResult(
+                command=cmd,
+                returncode=0,
+                stdout=json.dumps({"ok": True}),
+                stderr="",
+            )
+
+    fake_runner = _DaemonRunner()
+    fake_cli = NocaCLI(runner=fake_runner)
+
+    active_mic = 0
+    max_active_mic = 0
+    approval_done = asyncio.Event()
+    barge_in_waiting = asyncio.Event()
+    never_set = asyncio.Event()
+    barge_in_cancelled = False
+    barge_in_calls = 0
+
+    async def _approval_listen(_prompt: str) -> TranscriptResult:
+        nonlocal active_mic, max_active_mic
+        active_mic += 1
+        max_active_mic = max(max_active_mic, active_mic)
+        try:
+            await asyncio.sleep(0.01)
+            return TranscriptResult(text="approve", duration_ms=300, inference_ms=10)
+        finally:
+            active_mic -= 1
+            approval_done.set()
+
+    async def _barge_in_listen() -> TranscriptResult:
+        nonlocal active_mic, max_active_mic, barge_in_calls, barge_in_cancelled
+        active_mic += 1
+        max_active_mic = max(max_active_mic, active_mic)
+        barge_in_calls += 1
+        try:
+            if barge_in_calls == 1:
+                await asyncio.sleep(0.01)
+                return TranscriptResult(text="pause", duration_ms=200, inference_ms=10)
+            if not approval_done.is_set():
+                return TranscriptResult(text="", duration_ms=100, inference_ms=5)
+            barge_in_waiting.set()
+            await never_set.wait()
+            return TranscriptResult(text="", duration_ms=100, inference_ms=5)
+        except asyncio.CancelledError:
+            barge_in_cancelled = True
+            raise
+        finally:
+            active_mic -= 1
+
+    captured_events: list[str] = []
+
+    class _FakeServer:
+        def __init__(self, fastapi_app: Any) -> None:
+            self._app = fastapi_app
+
+        async def serve(self) -> None:
+            bus: EventBus = self._app.state.event_bus
+            async with bus.subscription() as queue:
+                required = {"approval_requested", "approval_resolved", "barge_in"}
+                while not (required.issubset(captured_events) and barge_in_waiting.is_set()):
+                    if required.issubset(captured_events):
+                        await asyncio.wait_for(barge_in_waiting.wait(), timeout=2.0)
+                    else:
+                        event = await asyncio.wait_for(queue.get(), timeout=2.0)
+                        captured_events.append(event.event)
+
+    settings = Settings(
+        backend="mock",
+        tts_enabled=False,
+        post_tts_cooldown_ms=0,
+        barge_in_enabled=True,
+        idle_unload_seconds=0,
+    )
+    await _run_daemon(
+        settings,
+        sandbox="box-1",
+        task_id="task-9",
+        cli=fake_cli,
+        listen_fn=_approval_listen,
+        barge_in_listen_fn=_barge_in_listen,
+        server_factory=lambda fastapi_app, _host, _port: _FakeServer(fastapi_app),
+    )
+
+    assert {"approval_requested", "approval_resolved", "barge_in"}.issubset(captured_events)
+    assert max_active_mic == 1
+    assert barge_in_cancelled is True
+    assert any(cmd[:3] == ("noca", "task", "respond") for cmd in fake_runner.calls)
+    assert any(cmd[:3] == ("noca", "task", "pause") for cmd in fake_runner.calls)
+
+
+@pytest.mark.asyncio
+async def test_run_daemon_skips_barge_in_when_disabled() -> None:
+    import asyncio
+    import json
+    from collections.abc import Sequence
+
+    from noca_voice.bridge.noca_cli import CommandResult, NocaCLI
+    from noca_voice.cli import _run_daemon
+
+    class _DoneRunner:
+        async def run(
+            self,
+            argv: Sequence[str],
+            *,
+            timeout: float | None = None,
+        ) -> CommandResult:
+            return CommandResult(
+                command=tuple(str(part) for part in argv),
+                returncode=0,
+                stdout=json.dumps({"state": "completed"}),
+                stderr="",
+            )
+
+    barge_in_called = False
+
+    async def _barge_in_listen() -> TranscriptResult:
+        nonlocal barge_in_called
+        barge_in_called = True
+        return TranscriptResult(text="stop", duration_ms=100, inference_ms=5)
+
+    class _InstantServer:
+        async def serve(self) -> None:
+            await asyncio.sleep(0.02)
+
+    settings = Settings(backend="mock", tts_enabled=False, barge_in_enabled=False)
+    await _run_daemon(
+        settings,
+        sandbox="box-1",
+        task_id="task-10",
+        cli=NocaCLI(runner=_DoneRunner()),
+        barge_in_listen_fn=_barge_in_listen,
+        server_factory=lambda _app, _host, _port: _InstantServer(),
+    )
+
+    assert barge_in_called is False

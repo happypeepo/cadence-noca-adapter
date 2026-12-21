@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import builtins
 import gc
+import importlib.util
 import io
+import json
 import math
+import os
+import shutil
+import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -18,7 +24,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from noca_voice.config import Settings
+from noca_voice.config import MODEL_SPECS, Settings
 from noca_voice.core import (
     CHANNELS,
     DEFAULT_BLOCK_MS,
@@ -26,20 +32,33 @@ from noca_voice.core import (
     SAMPLE_WIDTH_BYTES,
     AudioCapture,
     AudioRingBuffer,
+    CadenceHostSession,
     CadenceLocalEngine,
     EndpointingVAD,
     EngineManager,
+    MLXAudioSession,
     MockASREngine,
+    RuntimeSession,
     SpeechDetector,
+    TranscribeCLISession,
     VADConfig,
     build_engine_manager,
     check_microphone_access,
     compute_rms,
     default_model_dir,
+    detect_available_runtime,
+    find_cadence_gguf_host,
+    find_cadence_mlx_host,
+    find_transcribe_cli,
+    load_cadence_runtime,
     normalize_dev_transcript,
+    pcm16_to_float32_le,
     pcm_duration_ms,
     read_pcm_from_file,
+    recv_cadence_msg,
+    send_cadence_msg,
 )
+from noca_voice.core import cadence_runtime as cadence_runtime_mod
 from noca_voice.sdk import confirm, listen, listen_result
 from noca_voice.types import ASREngine, EngineManagerLike, ModelSpec
 
@@ -431,14 +450,617 @@ def test_mock_asr_engine_pcm_and_file(tmp_path: Path) -> None:
     assert engine.unload_count == 1
 
 
-def test_cadence_local_engine_default_not_implemented(tmp_path: Path) -> None:
-    engine = CadenceLocalEngine(model_variant="nano-q3-gguf", model_cache_dir=tmp_path)
-    assert isinstance(engine, ASREngine)
-    assert engine.model_dir == tmp_path / "nano-q3-gguf"
-    with pytest.raises(NotImplementedError, match="nano-q3-gguf"):
-        engine.load()
-    with pytest.raises(NotImplementedError):
-        engine._infer_pcm(object(), b"")
+def _touch_complete_model_bundle(cache_dir: Path, spec: ModelSpec) -> Path:
+    model_dir = cache_dir / spec.variant
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / spec.filename).write_bytes(b"weights")
+    for fname in spec.supporting_files:
+        (model_dir / fname).write_text("{}", encoding="utf-8")
+    return model_dir
+
+
+def _write_fake_cadence_host(script_path: Path, *, mode: str = "unix") -> Path:
+    """Create an executable fake Cadence host speaking the real 4-byte BE protocol."""
+    use_tcp = mode == "tcp"
+    script = f"""#!{sys.executable}
+import argparse
+import json
+import os
+import socket
+import struct
+import sys
+
+def recv_exact(conn, size):
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        data = conn.recv(remaining)
+        if not data:
+            raise ConnectionError("EOF")
+        chunks.append(data)
+        remaining -= len(data)
+    return b"".join(chunks)
+
+def recv_msg(conn):
+    (header_len,) = struct.unpack(">I", recv_exact(conn, 4))
+    header = json.loads(recv_exact(conn, header_len).decode("utf-8"))
+    payload_bytes = header.get("payload_bytes", 0)
+    payload = recv_exact(conn, payload_bytes) if payload_bytes else b""
+    return header, payload
+
+def send_msg(conn, header, payload=b""):
+    wire = dict(header)
+    wire["payload_bytes"] = len(payload)
+    raw = json.dumps(wire).encode("utf-8")
+    conn.sendall(struct.pack(">I", len(raw)) + raw + payload)
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--socket", required=True)
+parser.add_argument("--engine-id", required=True)
+parser.add_argument("--model", required=True)
+args = parser.parse_args()
+
+if {use_tcp!r}:
+    host, port_str = args.socket.rsplit(":", 1)
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, int(port_str)))
+else:
+    if os.path.exists(args.socket):
+        os.unlink(args.socket)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(args.socket)
+
+srv.listen(1)
+print("READY", flush=True)
+conn, _ = srv.accept()
+try:
+    while True:
+        header, payload = recv_msg(conn)
+        op = header.get("op")
+        if op == "shutdown":
+            send_msg(conn, {{"ok": True}})
+            break
+        if op == "transcribe":
+            lang = header.get("language", "en")
+            if lang == "fail":
+                send_msg(conn, {{"ok": False, "error": "forced host failure"}})
+                continue
+            num_floats = len(payload) // 4
+            vals = struct.unpack(f"<{{num_floats}}f", payload) if num_floats else ()
+            first_val = round(vals[0], 4) if vals else 0.0
+            last_val = round(vals[-1], 4) if vals else 0.0
+            text = (
+                f"  {{args.engine_id}}|{{os.path.basename(args.model)}}"
+                f"|{{lang}}|{{num_floats}}|{{first_val}}|{{last_val}}  "
+            )
+            send_msg(conn, {{"ok": True, "transcript": {{"text": text}}}})
+        else:
+            send_msg(conn, {{"ok": False, "error": f"unknown op {{op}}"}})
+finally:
+    conn.close()
+    srv.close()
+"""
+    script_path.write_text(script, encoding="utf-8")
+    os.chmod(script_path, 0o755)
+    return script_path
+
+
+def test_pcm16_to_float32_le_conversion() -> None:
+    assert pcm16_to_float32_le(b"") == b""
+    assert pcm16_to_float32_le(b"\x01") == b""  # single odd byte dropped cleanly
+    raw = struct.pack("<3h", -32768, 0, 32767) + b"\x7f"
+    converted = pcm16_to_float32_le(raw)
+    arr = np.frombuffer(converted, dtype="<f4")
+    assert arr.shape == (3,)
+    assert arr[0] == pytest.approx(-1.0, abs=1e-6)
+    assert arr[1] == pytest.approx(0.0, abs=1e-6)
+    assert arr[2] == pytest.approx(32767.0 / 32768.0, abs=1e-6)
+    assert np.all((arr >= -1.0) & (arr <= 1.0))
+
+
+def test_cadence_protocol_framing_and_errors() -> None:
+    client, server = socket.socketpair()
+    try:
+        payload = b"\x00\x01\x02\x03"
+        send_cadence_msg(client, {"op": "transcribe", "language": "en"}, payload)
+
+        # Inspect raw wire prefix directly.
+        raw_len = struct.unpack(">I", server.recv(4))[0]
+        raw_header = server.recv(raw_len)
+        parsed = json.loads(raw_header.decode("utf-8"))
+        assert parsed == {"op": "transcribe", "language": "en", "payload_bytes": 4}
+        assert server.recv(4) == payload
+
+        # Round-trip via recv_cadence_msg.
+        send_cadence_msg(server, {"ok": True, "transcript": {"text": "hi"}})
+        header, body = recv_cadence_msg(client)
+        assert header == {"ok": True, "transcript": {"text": "hi"}, "payload_bytes": 0}
+        assert body == b""
+
+        # Header > 1 MiB rejected on both send and receive.
+        with pytest.raises(ValueError, match="exceeds maximum"):
+            send_cadence_msg(client, {"pad": "x" * (1024 * 1024 + 10)})
+
+        server.sendall(struct.pack(">I", 1024 * 1024 + 1))
+        with pytest.raises(ValueError, match="Invalid Cadence header size"):
+            recv_cadence_msg(client)
+
+        # Invalid JSON and negative payload_bytes rejected.
+        bad_json = b"{not-json"
+        server.sendall(struct.pack(">I", len(bad_json)) + bad_json)
+        with pytest.raises(ValueError, match="Malformed Cadence JSON header"):
+            recv_cadence_msg(client)
+
+        neg_payload = json.dumps({"payload_bytes": -1}).encode("utf-8")
+        server.sendall(struct.pack(">I", len(neg_payload)) + neg_payload)
+        with pytest.raises(ValueError, match="Invalid Cadence payload_bytes"):
+            recv_cadence_msg(client)
+
+        # Truncated read raises ConnectionError.
+        server.sendall(struct.pack(">I", 10) + b"short")
+        server.close()
+        with pytest.raises(ConnectionError, match="closed"):
+            recv_cadence_msg(client)
+    finally:
+        client.close()
+        server.close()
+
+
+def test_runtime_discovery_and_detection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mlx_override = tmp_path / "custom-mlx-host"
+    mlx_env = tmp_path / "env-mlx-host"
+    gguf_which = tmp_path / "which-gguf-host"
+    cache_bin_dir = tmp_path / "cache-bin"
+    cache_bin_dir.mkdir()
+    transcribe_cached = cache_bin_dir / "transcribe"
+
+    for p in (mlx_override, mlx_env, gguf_which, transcribe_cached):
+        p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(p, 0o755)
+
+    monkeypatch.setattr(cadence_runtime_mod, "DEFAULT_BIN_DIR", cache_bin_dir)
+    monkeypatch.setattr(cadence_runtime_mod, "MACOS_CADENCE_APP_MLX_HOST", tmp_path / "no-app")
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.delenv(cadence_runtime_mod.CADENCE_MLX_HOST_ENV, raising=False)
+    monkeypatch.delenv(cadence_runtime_mod.CADENCE_GGUF_HOST_ENV, raising=False)
+    monkeypatch.delenv(cadence_runtime_mod.TRANSCRIBE_BIN_ENV, raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+
+    assert find_cadence_mlx_host() is None
+    assert find_cadence_gguf_host() is None
+    assert find_transcribe_cli() == transcribe_cached
+
+    # Override beats env.
+    monkeypatch.setenv(cadence_runtime_mod.CADENCE_MLX_HOST_ENV, str(mlx_env))
+    assert find_cadence_mlx_host() == mlx_env
+    assert find_cadence_mlx_host(mlx_override) == mlx_override
+
+    mlx_spec = MODEL_SPECS["nano-q3-mlx"]
+    gguf_spec = MODEL_SPECS["nano-q3-gguf"]
+
+    ok, detail = detect_available_runtime(mlx_spec, mlx_host_bin=mlx_override)
+    assert ok is True
+    assert "cadence-engine-host" in detail
+
+    monkeypatch.delenv(cadence_runtime_mod.CADENCE_MLX_HOST_ENV, raising=False)
+    ok_missing, detail_missing = detect_available_runtime(mlx_spec)
+    assert ok_missing is False
+    assert "noca-voice[mlx]" in detail_missing
+    assert "cadence-engine-host" in detail_missing
+
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name == "mlx_audio" else None,
+    )
+    ok_mlx_audio, detail_mlx_audio = detect_available_runtime(mlx_spec)
+    assert ok_mlx_audio is True
+    assert "mlx-audio" in detail_mlx_audio
+
+    ok_cli, detail_cli = detect_available_runtime(gguf_spec)
+    assert ok_cli is True
+    assert "transcribe" in detail_cli
+
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: str(gguf_which) if name == "cadence-gguf-host" else None,
+    )
+    assert find_cadence_gguf_host() == gguf_which
+    ok_gguf, detail_gguf = detect_available_runtime(gguf_spec)
+    assert ok_gguf is True
+    assert "cadence-gguf-host" in detail_gguf
+
+    # Missing both GGUF host and transcribe CLI gives actionable hint.
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    transcribe_cached.unlink()
+    ok_gguf_miss, detail_gguf_miss = detect_available_runtime(gguf_spec)
+    assert ok_gguf_miss is False
+    assert "cadence-gguf-host" in detail_gguf_miss
+    assert "transcribe" in detail_gguf_miss
+
+
+def test_cadence_local_engine_missing_weights_and_supporting_files(tmp_path: Path) -> None:
+    gguf_engine = CadenceLocalEngine(model_variant="nano-q3-gguf", model_cache_dir=tmp_path)
+    assert isinstance(gguf_engine, ASREngine)
+    assert gguf_engine.model_dir == tmp_path / "nano-q3-gguf"
+    with pytest.raises(FileNotFoundError, match="noca-voice init"):
+        gguf_engine.load()
+
+    # For nano-q3-mlx, primary weight alone without supporting files must fail clearly.
+    mlx_dir = tmp_path / "nano-q3-mlx"
+    mlx_dir.mkdir()
+    (mlx_dir / MODEL_SPECS["nano-q3-mlx"].filename).write_bytes(b"weights")
+    mlx_engine = CadenceLocalEngine(model_variant="nano-q3-mlx", model_cache_dir=tmp_path)
+    with pytest.raises(FileNotFoundError, match="config.json") as exc_info:
+        mlx_engine.load()
+    assert "tokenizer.json" in str(exc_info.value)
+    assert "noca-voice init" in str(exc_info.value)
+
+
+def test_cadence_local_engine_missing_runtime_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cadence_runtime_mod, "find_cadence_mlx_host", lambda override=None: None)
+    monkeypatch.setattr(cadence_runtime_mod, "find_cadence_gguf_host", lambda override=None: None)
+    monkeypatch.setattr(cadence_runtime_mod, "find_transcribe_cli", lambda override=None: None)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+
+    _touch_complete_model_bundle(tmp_path, MODEL_SPECS["nano-q3-mlx"])
+    _touch_complete_model_bundle(tmp_path, MODEL_SPECS["nano-q3-gguf"])
+
+    mlx_engine = CadenceLocalEngine(model_variant="nano-q3-mlx", model_cache_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="noca-voice\\[mlx\\]"):
+        mlx_engine.load()
+
+    gguf_engine = CadenceLocalEngine(model_variant="nano-q3-gguf", model_cache_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="cadence-gguf-host"):
+        gguf_engine.load()
+
+
+def test_load_cadence_runtime_priority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mlx_dir = _touch_complete_model_bundle(tmp_path, MODEL_SPECS["nano-q3-mlx"])
+    gguf_dir = _touch_complete_model_bundle(tmp_path, MODEL_SPECS["nano-q3-gguf"])
+    calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    class _FakeHost:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            calls.append(("host", args, kwargs))
+
+        def transcribe(self, pcm_16k_mono: bytes, language: str = "en") -> str:
+            return "host"
+
+        def close(self) -> None:
+            return None
+
+    class _FakeMLX:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            calls.append(("mlx", args, kwargs))
+
+        def transcribe(self, pcm_16k_mono: bytes, language: str = "en") -> str:
+            return "mlx"
+
+        def close(self) -> None:
+            return None
+
+    class _FakeCLI:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            calls.append(("cli", args, kwargs))
+
+        def transcribe(self, pcm_16k_mono: bytes, language: str = "en") -> str:
+            return "cli"
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(cadence_runtime_mod, "CadenceHostSession", _FakeHost)
+    monkeypatch.setattr(cadence_runtime_mod, "MLXAudioSession", _FakeMLX)
+    monkeypatch.setattr(cadence_runtime_mod, "TranscribeCLISession", _FakeCLI)
+
+    fake_mlx_host = tmp_path / "cadence-engine-host"
+    fake_gguf_host = tmp_path / "cadence-gguf-host"
+    fake_cli = tmp_path / "transcribe"
+
+    # MLX prefers cadence-engine-host over mlx-audio.
+    monkeypatch.setattr(
+        cadence_runtime_mod,
+        "find_cadence_mlx_host",
+        lambda override=None: fake_mlx_host,
+    )
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    session = load_cadence_runtime(mlx_dir, MODEL_SPECS["nano-q3-mlx"])
+    assert isinstance(session, RuntimeSession)
+    assert calls[-1][0] == "host"
+    assert calls[-1][1] == (fake_mlx_host, mlx_dir, "nano-q3-mlx")
+
+    # MLX falls back to mlx-audio when host is absent.
+    monkeypatch.setattr(cadence_runtime_mod, "find_cadence_mlx_host", lambda override=None: None)
+    load_cadence_runtime(mlx_dir, MODEL_SPECS["nano-q3-mlx"])
+    assert calls[-1][0] == "mlx"
+    assert calls[-1][2] == {"cache_limit_mb": 12}
+
+    # GGUF prefers cadence-gguf-host over transcribe CLI.
+    monkeypatch.setattr(
+        cadence_runtime_mod,
+        "find_cadence_gguf_host",
+        lambda override=None: fake_gguf_host,
+    )
+    monkeypatch.setattr(cadence_runtime_mod, "find_transcribe_cli", lambda override=None: fake_cli)
+    load_cadence_runtime(gguf_dir, MODEL_SPECS["nano-q3-gguf"])
+    assert calls[-1][0] == "host"
+    assert calls[-1][1] == (
+        fake_gguf_host,
+        gguf_dir / MODEL_SPECS["nano-q3-gguf"].filename,
+        "nano-q3-gguf",
+    )
+
+    # GGUF falls back to transcribe CLI when host is absent.
+    monkeypatch.setattr(cadence_runtime_mod, "find_cadence_gguf_host", lambda override=None: None)
+    load_cadence_runtime(gguf_dir, MODEL_SPECS["nano-q3-gguf"])
+    assert calls[-1][0] == "cli"
+    assert calls[-1][1] == (fake_cli, gguf_dir / MODEL_SPECS["nano-q3-gguf"].filename)
+
+
+def test_cadence_host_session_unix_socket_end_to_end(tmp_path: Path) -> None:
+    host_script = _write_fake_cadence_host(tmp_path / "fake-host.py", mode="unix")
+    model_file = tmp_path / "nano-Q3_K_M-text.gguf"
+    model_file.write_bytes(b"gguf")
+
+    session = CadenceHostSession(
+        host_script,
+        model_file,
+        "nano-q3-gguf",
+        startup_timeout_s=5.0,
+        request_timeout_s=5.0,
+        use_tcp=False,
+    )
+    assert isinstance(session, RuntimeSession)
+    tmpdir_path = Path(session._tmpdir.name) if session._tmpdir is not None else None
+    proc = session._proc
+    assert tmpdir_path is not None and tmpdir_path.exists()
+    assert proc is not None
+
+    try:
+        pcm = struct.pack("<4h", -32768, 0, 16384, 32767)
+        transcript = session.transcribe(pcm, language="en")
+        assert transcript == "nano-q3-gguf|nano-Q3_K_M-text.gguf|en|4|-1.0|1.0"
+
+        with pytest.raises(RuntimeError, match="forced host failure"):
+            session.transcribe(pcm, language="fail")
+    finally:
+        session.close()
+
+    # Shutdown cleaned up subprocess and temp socket dir; repeated close is idempotent.
+    assert proc.poll() == 0
+    assert not tmpdir_path.exists()
+    session.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        session.transcribe(b"")
+
+
+def test_cadence_host_session_tcp_and_early_exit(tmp_path: Path) -> None:
+    tcp_host = _write_fake_cadence_host(tmp_path / "fake-tcp-host.py", mode="tcp")
+    model_file = tmp_path / "model.safetensors"
+    model_file.write_bytes(b"mlx")
+
+    session = CadenceHostSession(
+        tcp_host,
+        model_file,
+        "nano-q3-mlx",
+        startup_timeout_s=5.0,
+        request_timeout_s=5.0,
+        use_tcp=True,
+    )
+    try:
+        pcm = struct.pack("<2h", 0, 16384)
+        assert session.transcribe(pcm, language="de") == (
+            "nano-q3-mlx|model.safetensors|de|2|0.0|0.5"
+        )
+    finally:
+        session.close()
+
+    broken_host = tmp_path / "broken-host.py"
+    broken_host.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "print('boom: bad model', file=sys.stderr, flush=True)\n"
+        "sys.exit(7)\n",
+        encoding="utf-8",
+    )
+    os.chmod(broken_host, 0o755)
+    with pytest.raises(RuntimeError, match="boom: bad model"):
+        CadenceHostSession(broken_host, model_file, "nano-q3-gguf", startup_timeout_s=5.0)
+
+
+def test_mlx_audio_session_cache_limit_fallback_and_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, Any]] = []
+    gc_calls: list[int] = []
+    monkeypatch.setattr(gc, "collect", lambda: gc_calls.append(1) or 0)
+
+    class _FakeModelClean:
+        def generate(self, audio: np.ndarray, *, language: str, transcript_mode: str) -> Any:
+            events.append(("generate_clean", (audio.dtype, language, transcript_mode, audio.shape)))
+            return types.SimpleNamespace(text="  clean transcript  ")
+
+    class _FakeMX:
+        def set_cache_limit(self, limit: int) -> None:
+            events.append(("set_cache_limit", limit))
+
+        def clear_cache(self) -> None:
+            events.append(("clear_cache", None))
+
+    class _FakeSTT:
+        def load(self, model_dir: str) -> _FakeModelClean:
+            events.append(("load", model_dir))
+            return _FakeModelClean()
+
+    session = MLXAudioSession(
+        tmp_path,
+        cache_limit_mb=12,
+        mx_module=_FakeMX(),
+        stt_module=_FakeSTT(),
+    )
+    assert isinstance(session, RuntimeSession)
+    assert events[0] == ("set_cache_limit", 12 * 1024 * 1024)
+    assert events[1] == ("load", str(tmp_path))
+
+    pcm = struct.pack("<2h", -32768, 16384)
+    assert session.transcribe(pcm, language="fr") == "clean transcript"
+    assert events[2] == ("generate_clean", (np.dtype("<f4"), "fr", "clean", (2,)))
+
+    session.close()
+    assert ("clear_cache", None) in events
+    assert len(gc_calls) >= 1
+    session.close()  # idempotent
+
+    # TypeError fallback when model.generate does not accept transcript_mode, plus mx.metal.*.
+    metal_events: list[tuple[str, Any]] = []
+
+    class _FakeModelLegacy:
+        def generate(self, audio: np.ndarray, *, language: str) -> str:
+            metal_events.append(("generate_legacy", (language, float(audio[0]))))
+            return "  legacy output  "
+
+    class _FakeMXMetal:
+        class _Metal:
+            @staticmethod
+            def set_cache_limit(limit: int) -> None:
+                metal_events.append(("metal_set_limit", limit))
+
+            @staticmethod
+            def clear_cache() -> None:
+                metal_events.append(("metal_clear_cache", None))
+
+        metal = _Metal()
+
+    class _FakeSTTLegacy:
+        def load(self, model_dir: str) -> _FakeModelLegacy:
+            return _FakeModelLegacy()
+
+    legacy_session = MLXAudioSession(
+        tmp_path,
+        cache_limit_mb=12,
+        mx_module=_FakeMXMetal(),
+        stt_module=_FakeSTTLegacy(),
+    )
+    assert metal_events[0] == ("metal_set_limit", 12 * 1024 * 1024)
+    assert legacy_session.transcribe(struct.pack("<1h", 0), language="en") == "legacy output"
+    legacy_session.close()
+    assert ("metal_clear_cache", None) in metal_events
+
+
+def test_transcribe_cli_session_argv_wav_and_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cli_bin = tmp_path / "transcribe"
+    model_path = tmp_path / "nano-Q3_K_M-text.gguf"
+    pcm = _make_sine_pcm(duration_ms=60)
+    captured_argv: list[str] = []
+    seen_wav_paths: list[Path] = []
+
+    def fake_run(
+        argv: list[str],
+        *,
+        capture_output: bool,
+        text: bool,
+        timeout: float,
+        check: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        assert capture_output is True
+        assert text is True
+        assert check is False
+        assert timeout > 0
+        captured_argv[:] = argv
+        wav_path = Path(argv[argv.index("-f") + 1])
+        seen_wav_paths.append(wav_path)
+        assert wav_path.is_file()
+        with wave.open(str(wav_path), "rb") as wf:
+            assert wf.getnchannels() == 1
+            assert wf.getsampwidth() == 2
+            assert wf.getframerate() == 16000
+            assert wf.readframes(wf.getnframes()) == pcm
+        return subprocess.CompletedProcess(argv, 0, stdout="  hello cli \n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    session = TranscribeCLISession(cli_bin, model_path)
+    assert isinstance(session, RuntimeSession)
+    assert session.transcribe(pcm, language="es") == "hello cli"
+    assert captured_argv[0] == str(cli_bin)
+    assert captured_argv[1:3] == ["-m", str(model_path)]
+    assert captured_argv[3] == "-f"
+    assert captured_argv[5:7] == ["-l", "es"]
+    assert not seen_wav_paths[-1].exists()
+    session.close()
+
+    def failing_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        wav_path = Path(argv[argv.index("-f") + 1])
+        seen_wav_paths.append(wav_path)
+        return subprocess.CompletedProcess(argv, 2, stdout="", stderr="decode failed")
+
+    monkeypatch.setattr(subprocess, "run", failing_run)
+    with pytest.raises(RuntimeError, match="decode failed"):
+        session.transcribe(pcm, language="en")
+    assert not seen_wav_paths[-1].exists()
+
+
+def test_cadence_local_engine_unload_calls_close_before_gc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    order: list[str] = []
+
+    class _FakeRuntime:
+        def transcribe(self, pcm_16k_mono: bytes, language: str = "en") -> str:
+            return f"{language}:{len(pcm_16k_mono)}"
+
+        def close(self) -> None:
+            order.append("close")
+
+    monkeypatch.setattr(gc, "collect", lambda: order.append("gc") or 0)
+    engine = CadenceLocalEngine(
+        model_variant="nano-q3-gguf",
+        model_cache_dir=tmp_path,
+        language="de",
+        weight_loader=lambda model_dir, spec: _FakeRuntime(),
+    )
+    res = engine.transcribe_pcm(_make_sine_pcm(duration_ms=30))
+    assert res.text == "de:960"
+    engine.unload()
+    assert engine.is_loaded is False
+    assert order == ["close", "gc"]
+
+    # Even if close() raises, handle is cleared and gc.collect() still executes.
+    order.clear()
+
+    class _ExplodingRuntime:
+        def transcribe(self, pcm_16k_mono: bytes, language: str = "en") -> str:
+            return "ok"
+
+        def close(self) -> None:
+            order.append("close")
+            raise OSError("broken pipe")
+
+    engine_err = CadenceLocalEngine(
+        model_variant="nano-q3-mlx",
+        model_cache_dir=tmp_path,
+        weight_loader=lambda model_dir, spec: _ExplodingRuntime(),
+    )
+    engine_err.load()
+    engine_err.unload()
+    assert engine_err.is_loaded is False
+    assert order == ["close", "gc"]
 
 
 def test_cadence_local_engine_injected_hooks_and_gc(
@@ -458,7 +1080,7 @@ def test_cadence_local_engine_injected_hooks_and_gc(
     monkeypatch.setattr(gc, "collect", lambda: gc_calls.append(1) or 0)
 
     engine = CadenceLocalEngine(
-        model_variant="nano-q2-mlx",
+        model_variant="nano-q3-mlx",
         model_cache_dir=tmp_path,
         weight_loader=loader,
         infer_fn=infer,
@@ -469,14 +1091,35 @@ def test_cadence_local_engine_injected_hooks_and_gc(
     res = engine.transcribe_file(wav_path)
     assert engine.is_loaded is True
     assert len(loaded_args) == 1
-    assert loaded_args[0][0] == tmp_path / "nano-q2-mlx"
-    assert loaded_args[0][1].variant == "nano-q2-mlx"
-    assert res.text == f"nano-q2-mlx:{len(pcm)}"
+    assert loaded_args[0][0] == tmp_path / "nano-q3-mlx"
+    assert loaded_args[0][1].variant == "nano-q3-mlx"
+    assert res.text == f"nano-q3-mlx:{len(pcm)}"
     assert res.duration_ms == 60
 
     engine.unload()
     assert engine.is_loaded is False
     assert len(gc_calls) >= 1
+
+
+def test_build_engine_manager_forwards_cadence_runtime_settings(tmp_path: Path) -> None:
+    mlx_bin = tmp_path / "cadence-engine-host"
+    gguf_bin = tmp_path / "cadence-gguf-host"
+    settings = Settings(
+        backend="cadence_local",
+        model_variant="nano-q3-mlx",
+        model_cache_dir=tmp_path,
+        language="ja",
+        cadence_mlx_host_bin=mlx_bin,
+        cadence_gguf_host_bin=gguf_bin,
+        idle_unload_seconds=0,
+    )
+    manager = build_engine_manager(settings)
+    assert isinstance(manager.engine, CadenceLocalEngine)
+    assert manager.engine.spec.variant == "nano-q3-mlx"
+    assert manager.engine.model_dir == tmp_path / "nano-q3-mlx"
+    assert manager.engine.language == "ja"
+    assert manager.engine.mlx_host_bin == mlx_bin
+    assert manager.engine.gguf_host_bin == gguf_bin
 
 
 def test_engine_manager_lazy_load_and_idle_auto_unload(monkeypatch: pytest.MonkeyPatch) -> None:

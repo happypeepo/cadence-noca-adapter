@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 from noca_voice.bridge.noca_cli import NocaCLI
-from noca_voice.types import VoiceEventType
+from noca_voice.types import TranscriptResult, VoiceEventType
 
 BargeInAction = Literal["stop", "pause", "none"]
 
@@ -70,9 +71,83 @@ class BargeInHandler:
         return action
 
 
+class BargeInLoop:
+    """Continuously listen for strict single-word voice barge-in commands."""
+
+    def __init__(
+        self,
+        handler: BargeInHandler,
+        listen_fn: Callable[[], Awaitable[TranscriptResult]],
+        *,
+        mic_lock: asyncio.Lock | None = None,
+        idle_backoff_s: float = 0.05,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        if idle_backoff_s < 0:
+            raise ValueError("idle_backoff_s must be >= 0")
+        self.handler = handler
+        self.listen_fn = listen_fn
+        self.mic_lock = mic_lock
+        self.idle_backoff_s = idle_backoff_s
+        self._sleep_fn = sleep_fn
+
+    async def run(
+        self,
+        sandbox: str,
+        task_id: str,
+        *,
+        stop_event: asyncio.Event | None = None,
+        max_iterations: int | None = None,
+    ) -> list[BargeInAction]:
+        """Listen until stopped, ``max_iterations`` reached, or a ``stop`` command fires."""
+        actions: list[BargeInAction] = []
+        iterations = 0
+
+        try:
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if max_iterations is not None and iterations >= max_iterations:
+                    break
+
+                if self.mic_lock is not None:
+                    async with self.mic_lock:
+                        if stop_event is not None and stop_event.is_set():
+                            break
+                        result = await self.listen_fn()
+                else:
+                    result = await self.listen_fn()
+                iterations += 1
+
+                action: BargeInAction = "none"
+                if not result.timed_out and result.text.strip():
+                    action = await self.handler.handle_transcript(
+                        sandbox,
+                        task_id,
+                        result.text,
+                    )
+                    if action == "stop":
+                        actions.append(action)
+                        return actions
+                    if action == "pause":
+                        actions.append(action)
+
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if max_iterations is not None and iterations >= max_iterations:
+                    break
+                if action == "none":
+                    await self._sleep_fn(self.idle_backoff_s)
+        except asyncio.CancelledError:
+            raise
+
+        return actions
+
+
 __all__ = [
     "BargeInAction",
     "BargeInHandler",
+    "BargeInLoop",
     "PAUSE_TOKENS",
     "STOP_TOKENS",
     "classify_barge_in",

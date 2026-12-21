@@ -12,6 +12,7 @@ from noca_voice.bridge.barge_in import (
     STOP_TOKENS,
     BargeInAction,
     BargeInHandler,
+    BargeInLoop,
     classify_barge_in,
 )
 from noca_voice.bridge.noca_cli import (
@@ -34,6 +35,7 @@ __all__ = [
     "AsyncioSubprocessRunner",
     "BargeInAction",
     "BargeInHandler",
+    "BargeInLoop",
     "CommandResult",
     "NocaCLI",
     "NocaCLIError",

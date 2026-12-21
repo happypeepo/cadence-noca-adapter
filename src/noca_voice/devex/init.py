@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import posixpath
 import shutil
 import sys
 from collections.abc import Callable
@@ -58,24 +59,33 @@ def verify_sha256(path: Path, expected_sha256: str) -> bool:
     return hmac.compare_digest(actual.lower(), expected_sha256.strip().lower())
 
 
-def _default_download_weight(spec: ModelSpec, dest: Path) -> Path:
+def _verify_or_remove(path: Path, expected_sha256: str, label: str) -> None:
+    actual = _compute_sha256(path)
+    if not hmac.compare_digest(actual.lower(), expected_sha256.strip().lower()):
+        path.unlink(missing_ok=True)
+        raise ValueError(
+            f"SHA-256 mismatch for {label} {path}: expected {expected_sha256}, got {actual}"
+        )
+
+
+def _default_download_file(url: str, dest: Path, expected_sha256: str) -> Path:
     import httpx
 
-    temp_path = dest.with_suffix(f"{dest.suffix}.part")
+    temp_path = dest.with_name(f"{dest.name}.part")
     digest = hashlib.sha256()
     try:
-        with httpx.stream("GET", spec.url, follow_redirects=True) as response:
+        with httpx.stream("GET", url, follow_redirects=True) as response:
             response.raise_for_status()
             with temp_path.open("wb") as handle:
                 for chunk in response.iter_bytes(chunk_size=_HASH_CHUNK_BYTES):
                     handle.write(chunk)
                     digest.update(chunk)
         actual = digest.hexdigest()
-        if not hmac.compare_digest(actual.lower(), spec.sha256.strip().lower()):
+        if not hmac.compare_digest(actual.lower(), expected_sha256.strip().lower()):
             temp_path.unlink(missing_ok=True)
             raise ValueError(
-                f"SHA-256 mismatch for downloaded model {spec.filename}: "
-                f"expected {spec.sha256}, got {actual}"
+                f"SHA-256 mismatch for downloaded file {dest.name}: "
+                f"expected {expected_sha256}, got {actual}"
             )
         temp_path.replace(dest)
     except Exception:
@@ -89,11 +99,12 @@ def ensure_model_weights(
     spec: ModelSpec,
     *,
     download_fn: Callable[[ModelSpec, Path], Path] | None = None,
+    file_download_fn: Callable[[str, Path, str], Path] | None = None,
     skip_download: bool = False,
 ) -> Path:
-    """Ensure the model cache directory exists and weights match ``spec.sha256``.
+    """Ensure the model cache directory, primary weights, and supporting files match SHA-256.
 
-    Corrupted existing or downloaded weight files are deleted before raising
+    Corrupted existing or downloaded weight and supporting files are deleted before raising
     :class:`ValueError` so invalid bytes are never left on disk silently.
     """
     target_dir = cache_dir.expanduser() / spec.variant
@@ -104,31 +115,53 @@ def ensure_model_weights(
         return target_path
 
     if target_path.is_file():
-        actual = _compute_sha256(target_path)
-        if hmac.compare_digest(actual.lower(), spec.sha256.strip().lower()):
-            return target_path
-        target_path.unlink(missing_ok=True)
-        raise ValueError(
-            f"SHA-256 mismatch for existing model file {target_path}: "
-            f"expected {spec.sha256}, got {actual}"
-        )
+        _verify_or_remove(target_path, spec.sha256, "existing model file")
+        primary_path = target_path
+    elif file_download_fn is not None:
+        downloaded_path = file_download_fn(spec.url, target_path, spec.sha256)
+        if not downloaded_path.is_file():
+            raise ValueError(
+                f"Model download did not produce expected file for {spec.filename}: "
+                f"{downloaded_path}"
+            )
+        _verify_or_remove(downloaded_path, spec.sha256, "downloaded model file")
+        primary_path = downloaded_path
+    elif download_fn is not None:
+        downloaded_path = download_fn(spec, target_path)
+        if not downloaded_path.is_file():
+            raise ValueError(
+                f"Model download did not produce expected file for {spec.filename}: "
+                f"{downloaded_path}"
+            )
+        _verify_or_remove(downloaded_path, spec.sha256, "downloaded model file")
+        primary_path = downloaded_path
+    else:
+        primary_path = _default_download_file(spec.url, target_path, spec.sha256)
 
-    if download_fn is None:
-        return _default_download_weight(spec, target_path)
+    for filename, expected_sha in spec.supporting_files.items():
+        dest = target_dir / filename
+        if dest.is_file():
+            _verify_or_remove(dest, expected_sha, f"existing supporting file {filename}")
+        elif file_download_fn is not None:
+            downloaded_support = file_download_fn(
+                spec.supporting_file_url(filename),
+                dest,
+                expected_sha,
+            )
+            if not downloaded_support.is_file():
+                raise ValueError(
+                    f"Supporting file download did not produce expected file for {filename}: "
+                    f"{downloaded_support}"
+                )
+            _verify_or_remove(
+                downloaded_support,
+                expected_sha,
+                f"downloaded supporting file {filename}",
+            )
+        elif download_fn is None:
+            _default_download_file(spec.supporting_file_url(filename), dest, expected_sha)
 
-    downloaded_path = download_fn(spec, target_path)
-    if not downloaded_path.is_file():
-        raise ValueError(
-            f"Model download did not produce expected file for {spec.filename}: {downloaded_path}"
-        )
-    actual = _compute_sha256(downloaded_path)
-    if not hmac.compare_digest(actual.lower(), spec.sha256.strip().lower()):
-        downloaded_path.unlink(missing_ok=True)
-        raise ValueError(
-            f"SHA-256 mismatch for downloaded model file {downloaded_path}: "
-            f"expected {spec.sha256}, got {actual}"
-        )
-    return downloaded_path
+    return primary_path
 
 
 def resolve_skill_dir() -> Path:
@@ -153,6 +186,60 @@ def resolve_executable_path() -> str:
     if found:
         return found
     return sys.executable
+
+
+def is_ephemeral_uvx_path(executable: str) -> bool:
+    """Return ``True`` if ``executable`` points into an ephemeral ``uvx`` or ``/tmp/`` path."""
+    normalized = posixpath.normpath(executable.replace("\\", "/"))
+    return (
+        "uv/archive-v" in normalized
+        or ".cache/uv/archive" in normalized
+        or normalized.startswith("/tmp/")
+        or normalized.startswith("/private/tmp/")
+    )
+
+
+def resolve_mcp_command(
+    executable_override: str | None = None,
+) -> tuple[str, tuple[str, ...], str | None]:
+    """Resolve a persistent ``(command, args, warning)`` tuple for host MCP registration."""
+    if executable_override is not None:
+        return executable_override, ("mcp-serve",), None
+
+    found = shutil.which("noca-voice")
+    if found and not is_ephemeral_uvx_path(found):
+        return found, ("mcp-serve",), None
+
+    uvx_bin = shutil.which("uvx")
+    if uvx_bin:
+        if found:
+            warning = (
+                "Detected ephemeral uvx path; registering 'uvx noca-voice mcp-serve'. "
+                "Tip: run 'uv tool install noca-voice' for faster offline startup."
+            )
+        else:
+            warning = (
+                "'noca-voice' was not found on PATH; registering 'uvx noca-voice mcp-serve'. "
+                "Tip: run 'uv tool install noca-voice' for faster offline startup."
+            )
+        return uvx_bin, ("noca-voice", "mcp-serve"), warning
+
+    fallback = resolve_executable_path()
+    if found:
+        warning = (
+            f"Detected ephemeral uvx path '{found}', and 'uvx' was not found on PATH. "
+            "Tip: run 'uv tool install noca-voice' for a persistent installation."
+        )
+    else:
+        warning = (
+            f"'noca-voice' and 'uvx' were not found on PATH; falling back to '{fallback}'. "
+            "Tip: run 'uv tool install noca-voice' for a persistent installation."
+        )
+    return fallback, ("mcp-serve",), warning
+
+
+def _is_already_exists_error(exc: Exception) -> bool:
+    return "already exists" in str(exc).lower()
 
 
 def extract_sandbox_name(entry: Any) -> str | None:
@@ -191,6 +278,7 @@ async def run_init(
     cli: Any | None = None,
     mic_check_fn: Callable[[], tuple[bool, str]] | None = None,
     download_fn: Callable[[ModelSpec, Path], Path] | None = None,
+    file_download_fn: Callable[[str, Path, str], Path] | None = None,
     skill_dir: Path | None = None,
     executable_path: str | None = None,
 ) -> InitReport:
@@ -199,11 +287,12 @@ async def run_init(
     spec = resolve_model_spec(cfg.model_variant)
     steps: list[str] = []
 
-    # 1. Ensure model cache directory and weights.
+    # 1. Ensure model cache directory, weights, and supporting files.
     model_path = ensure_model_weights(
         cfg.model_cache_dir,
         spec,
         download_fn=download_fn,
+        file_download_fn=file_download_fn,
         skip_download=skip_download,
     )
     if skip_download:
@@ -231,17 +320,20 @@ async def run_init(
         steps.append(f"Using specified sandbox: {resolved_sandbox}")
 
     # 4. Register host-placed MCP server with BM25-optimized summary.
-    exe = executable_path if executable_path is not None else resolve_executable_path()
+    mcp_cmd, mcp_args, mcp_warning = resolve_mcp_command(executable_path)
+    if mcp_warning is not None:
+        steps.append(mcp_warning)
     await resolved_cli.mcp_add(
         "voice-ingress",
-        command=exe,
-        args=("mcp-serve",),
+        command=mcp_cmd,
+        args=mcp_args,
         summary=BM25_MCP_SUMMARY,
         execution_host="host",
         replace=True,
     )
     mcp_added = True
-    steps.append(f"Registered host MCP server 'voice-ingress' using {exe}")
+    cmd_display = " ".join((mcp_cmd, *mcp_args))
+    steps.append(f"Registered host MCP server 'voice-ingress' using {cmd_display}")
 
     # 5. Sync MCP catalog, verify connectivity, and upload Agent Skill if a sandbox is known.
     mcp_synced = False
@@ -257,9 +349,22 @@ async def run_init(
         steps.append(f"Verified MCP server 'voice-ingress' in sandbox '{resolved_sandbox}'")
 
         resolved_skill_dir = skill_dir if skill_dir is not None else resolve_skill_dir()
-        await resolved_cli.sandbox_skill_upload(resolved_sandbox, resolved_skill_dir)
-        skill_uploaded = True
-        steps.append(f"Uploaded skill from {resolved_skill_dir} to sandbox '{resolved_sandbox}'")
+        try:
+            await resolved_cli.sandbox_skill_upload(resolved_sandbox, resolved_skill_dir)
+        except Exception as exc:
+            if _is_already_exists_error(exc):
+                skill_uploaded = True
+                steps.append(
+                    f"Skill 'noca-voice-ingress' already installed in sandbox "
+                    f"'{resolved_sandbox}' (kept existing)"
+                )
+            else:
+                raise
+        else:
+            skill_uploaded = True
+            steps.append(
+                f"Uploaded skill from {resolved_skill_dir} to sandbox '{resolved_sandbox}'"
+            )
 
     return InitReport(
         sandbox=resolved_sandbox,
@@ -279,7 +384,9 @@ __all__ = [
     "InitReport",
     "ensure_model_weights",
     "extract_sandbox_name",
+    "is_ephemeral_uvx_path",
     "resolve_executable_path",
+    "resolve_mcp_command",
     "resolve_skill_dir",
     "run_init",
     "verify_sha256",

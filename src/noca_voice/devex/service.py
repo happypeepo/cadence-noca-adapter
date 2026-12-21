@@ -3,14 +3,34 @@
 from __future__ import annotations
 
 import plistlib
+import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from noca_voice.devex.init import resolve_executable_path
+from noca_voice.devex.init import is_ephemeral_uvx_path, resolve_executable_path
 
 LAUNCHD_LABEL = "com.noca-voice.daemon"
 SYSTEMD_UNIT_NAME = "noca-voice.service"
+
+
+def resolve_service_command(
+    executable: str | None = None,
+    args: Sequence[str] = ("daemon",),
+) -> tuple[str, tuple[str, ...]]:
+    """Resolve a persistent ``(executable, args)`` pair for background OS services."""
+    if executable is not None:
+        return executable, tuple(args)
+
+    found = shutil.which("noca-voice")
+    if found and not is_ephemeral_uvx_path(found):
+        return found, tuple(args)
+
+    uvx_bin = shutil.which("uvx")
+    if uvx_bin:
+        return uvx_bin, ("noca-voice", *args)
+
+    return resolve_executable_path(), tuple(args)
 
 
 def _quote_systemd_token(token: str) -> str:
@@ -90,15 +110,15 @@ def install_service(
 ) -> Path:
     """Write the OS background service definition and return its path."""
     plat, home, service_path = _resolve_service_target(platform_name, home_dir)
-    exe = executable if executable is not None else resolve_executable_path()
+    exe, resolved_args = resolve_service_command(executable, args=args)
     service_path.parent.mkdir(parents=True, exist_ok=True)
 
     if plat == "darwin":
         log_dir = home / "Library" / "Logs" / "noca-voice"
         log_dir.mkdir(parents=True, exist_ok=True)
-        content = render_launchd_plist(exe, args=args, log_dir=log_dir)
+        content = render_launchd_plist(exe, args=resolved_args, log_dir=log_dir)
     else:
-        content = render_systemd_unit(exe, args=args)
+        content = render_systemd_unit(exe, args=resolved_args)
 
     service_path.write_text(content, encoding="utf-8")
     return service_path
@@ -123,5 +143,6 @@ __all__ = [
     "install_service",
     "render_launchd_plist",
     "render_systemd_unit",
+    "resolve_service_command",
     "uninstall_service",
 ]

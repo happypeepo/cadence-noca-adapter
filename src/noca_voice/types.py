@@ -51,16 +51,21 @@ class VoiceEvent(BaseModel):
 
 
 class ModelSpec(BaseModel):
-    """Metadata and integrity hash for a local Cadence ASR weight bundle."""
+    """Metadata and integrity hashes for a local 3-bit Cadence ASR weight bundle."""
 
-    variant: Literal["nano-q2-mlx", "nano-q3-gguf"]
+    variant: Literal["nano-q3-mlx", "nano-q3-gguf"]
     repo_id: str
     filename: str
     url: str
     sha256: str
     size_bytes: int
     license: str
-    supporting_files: tuple[str, ...] = ()
+    supporting_files: dict[str, str] = Field(default_factory=dict)
+    cache_limit_mb: int | None = None
+
+    def supporting_file_url(self, filename: str) -> str:
+        """Return the Hugging Face download URL for a supporting file in ``repo_id``."""
+        return f"https://huggingface.co/{self.repo_id}/resolve/main/{filename}"
 
 
 @runtime_checkable
