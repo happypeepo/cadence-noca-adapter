@@ -1,0 +1,68 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "noca-voice"
+version = "0.1.0"
+description = "noca-voice-ingress: Plug-and-play local ASR adapter, NOCA control-plane daemon, and Agent Skill for NVIDIA NOCA"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "typer",
+    "rich",
+    "pydantic",
+    "pydantic-settings",
+    "mcp>=2.0.0",
+    "sounddevice",
+    "numpy",
+    "httpx",
+    "python-multipart",
+    "pyyaml",
+]
+
+[project.scripts]
+noca-voice = "noca_voice.cli:app"
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+    "mypy",
+    "types-PyYAML",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/noca_voice"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills/noca-voice-ingress" = "noca_voice/_bundled_skills/noca-voice-ingress"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+packages = ["noca_voice"]
+disallow_untyped_defs = true
+warn_return_any = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["sounddevice", "sounddevice.*"]
+ignore_missing_imports = true

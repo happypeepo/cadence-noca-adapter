@@ -1,0 +1,276 @@
+"""Environment doctor checking mic, weights, NOCA CLI, loopback port, and MCP registry."""
+
+from __future__ import annotations
+
+import socket
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel
+
+from noca_voice.config import Settings, load_settings, resolve_model_spec
+from noca_voice.devex.init import (
+    BM25_MCP_SUMMARY,
+    extract_sandbox_name,
+    resolve_executable_path,
+    resolve_skill_dir,
+)
+
+DEFAULT_NOCA_MCP_REGISTRY_PATH = Path("~/.noca/mcp/servers.yaml")
+_SERVER_NAME = "voice-ingress"
+_REQUIRED_ARG = "mcp-serve"
+
+
+class CheckResult(BaseModel):
+    """Outcome for a single doctor diagnostic check."""
+
+    name: str
+    ok: bool
+    detail: str
+    fixed: bool = False
+
+
+class DoctorReport(BaseModel):
+    """Aggregated doctor report across all system checks."""
+
+    checks: list[CheckResult]
+
+    @property
+    def all_ok(self) -> bool:
+        """Return ``True`` only when every diagnostic check passed."""
+        return all(check.ok for check in self.checks)
+
+
+def _default_mic_check() -> tuple[bool, str]:
+    from noca_voice.core.audio import check_microphone_access
+
+    return check_microphone_access()
+
+
+def _default_noca_cli() -> Any:
+    from noca_voice.bridge.noca_cli import NocaCLI
+
+    return NocaCLI()
+
+
+def _probe_loopback_port(host: str, port: int) -> tuple[bool, str]:
+    try:
+        with socket.create_connection((host, port), timeout=0.2):
+            return True, f"Listener active on {host}:{port}"
+    except OSError:
+        pass
+
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+        return True, f"Port {host}:{port} is available"
+    except OSError as exc:
+        return False, f"Port {host}:{port} unavailable: {exc}"
+
+
+def _find_voice_ingress_entry(data: Any) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        return None
+
+    for container_key in ("servers", "mcp_servers"):
+        container = data.get(container_key)
+        if isinstance(container, dict):
+            entry = container.get(_SERVER_NAME)
+            if isinstance(entry, dict):
+                return entry
+        elif isinstance(container, list):
+            for item in container:
+                if isinstance(item, dict) and item.get("name") == _SERVER_NAME:
+                    return item
+
+    direct = data.get(_SERVER_NAME)
+    if isinstance(direct, dict):
+        return direct
+
+    return None
+
+
+def _check_mcp_registry(registry_path: Path) -> tuple[bool, str]:
+    if not registry_path.is_file():
+        return False, f"MCP registry file not found: {registry_path}"
+
+    try:
+        raw_text = registry_path.read_text(encoding="utf-8")
+        data = yaml.safe_load(raw_text)
+    except (OSError, yaml.YAMLError) as exc:
+        return False, f"Failed to parse MCP registry {registry_path}: {exc}"
+
+    entry = _find_voice_ingress_entry(data)
+    if entry is None:
+        return False, f"'{_SERVER_NAME}' is not registered in {registry_path}"
+
+    exec_host = entry.get("execution_host")
+    if exec_host != "host":
+        return (
+            False,
+            f"'{_SERVER_NAME}' has execution_host={exec_host!r}, expected 'host'",
+        )
+
+    args = entry.get("args")
+    if not isinstance(args, (list, tuple)) or _REQUIRED_ARG not in args:
+        return (
+            False,
+            f"'{_SERVER_NAME}' args {args!r} do not include '{_REQUIRED_ARG}'",
+        )
+
+    return (
+        True,
+        f"'{_SERVER_NAME}' registered in {registry_path} (execution_host=host, args={list(args)})",
+    )
+
+
+def _check_model_weights(settings: Settings) -> CheckResult:
+    spec = resolve_model_spec(settings.model_variant)
+    model_dir = settings.model_cache_dir / spec.variant
+    weight_path = model_dir / spec.filename
+    if model_dir.is_dir() and weight_path.is_file():
+        return CheckResult(
+            name="model_weights",
+            ok=True,
+            detail=f"Found {spec.variant} weights at {weight_path}",
+        )
+    if model_dir.is_dir():
+        return CheckResult(
+            name="model_weights",
+            ok=False,
+            detail=(
+                f"Model directory exists at {model_dir} but weight file "
+                f"{spec.filename} is missing (run 'noca-voice init')"
+            ),
+        )
+    return CheckResult(
+        name="model_weights",
+        ok=False,
+        detail=(
+            f"Model cache directory {model_dir} and weights {spec.filename} "
+            "are missing (run 'noca-voice init')"
+        ),
+    )
+
+
+async def run_doctor(
+    settings: Settings | None = None,
+    *,
+    fix: bool = False,
+    sandbox: str | None = None,
+    noca_mcp_registry_path: Path | None = None,
+    cli: Any | None = None,
+    mic_check_fn: Callable[[], tuple[bool, str]] | None = None,
+    port_check_fn: Callable[[str, int], bool] | None = None,
+    skill_dir: Path | None = None,
+    executable_path: str | None = None,
+) -> DoctorReport:
+    """Run local health diagnostics and optionally repair MCP registration."""
+    cfg = settings if settings is not None else load_settings()
+    checks: list[CheckResult] = []
+
+    # 1. Microphone access.
+    check_mic = mic_check_fn if mic_check_fn is not None else _default_mic_check
+    mic_ok, mic_detail = check_mic()
+    checks.append(CheckResult(name="microphone", ok=mic_ok, detail=mic_detail))
+
+    # 2. Model cache directory and weights.
+    checks.append(_check_model_weights(cfg))
+
+    # 3. NOCA CLI binary and version.
+    resolved_cli = cli if cli is not None else _default_noca_cli()
+    try:
+        version_text = await resolved_cli.version()
+        checks.append(
+            CheckResult(
+                name="noca_cli",
+                ok=True,
+                detail=f"noca {str(version_text).strip()}".strip(),
+            )
+        )
+    except Exception as exc:
+        checks.append(
+            CheckResult(
+                name="noca_cli",
+                ok=False,
+                detail=f"noca CLI unavailable: {exc}",
+            )
+        )
+
+    # 4. Loopback host:port status.
+    if port_check_fn is not None:
+        port_ok = port_check_fn(cfg.host, cfg.port)
+        port_detail = (
+            f"Loopback endpoint {cfg.host}:{cfg.port} ready"
+            if port_ok
+            else f"Loopback endpoint {cfg.host}:{cfg.port} unavailable"
+        )
+    else:
+        port_ok, port_detail = _probe_loopback_port(cfg.host, cfg.port)
+    checks.append(CheckResult(name="loopback_port", ok=port_ok, detail=port_detail))
+
+    # 5. ~/.noca/mcp/servers.yaml registration (+ optional auto-repair).
+    registry_path = (
+        noca_mcp_registry_path
+        if noca_mcp_registry_path is not None
+        else DEFAULT_NOCA_MCP_REGISTRY_PATH
+    ).expanduser()
+    mcp_ok, mcp_detail = _check_mcp_registry(registry_path)
+    mcp_fixed = False
+
+    if not mcp_ok and fix:
+        try:
+            resolved_sandbox = sandbox.strip() if sandbox and sandbox.strip() else None
+            if resolved_sandbox is None:
+                sandboxes = await resolved_cli.sandbox_list()
+                if sandboxes:
+                    resolved_sandbox = extract_sandbox_name(sandboxes[0])
+
+            exe = executable_path if executable_path is not None else resolve_executable_path()
+            await resolved_cli.mcp_add(
+                _SERVER_NAME,
+                command=exe,
+                args=(_REQUIRED_ARG,),
+                summary=BM25_MCP_SUMMARY,
+                execution_host="host",
+                replace=True,
+            )
+            repaired_steps = ["mcp_add"]
+
+            if resolved_sandbox is not None:
+                await resolved_cli.sandbox_mcp_sync(resolved_sandbox)
+                repaired_steps.append(f"sandbox_mcp_sync({resolved_sandbox})")
+                await resolved_cli.mcp_check(_SERVER_NAME, sandbox=resolved_sandbox)
+                repaired_steps.append(f"mcp_check({resolved_sandbox})")
+                resolved_skill_dir = skill_dir if skill_dir is not None else resolve_skill_dir()
+                await resolved_cli.sandbox_skill_upload(resolved_sandbox, resolved_skill_dir)
+                repaired_steps.append(f"sandbox_skill_upload({resolved_sandbox})")
+
+            mcp_ok = True
+            mcp_fixed = True
+            mcp_detail = f"Repaired '{_SERVER_NAME}' via {', '.join(repaired_steps)}"
+        except Exception as exc:
+            mcp_detail = f"{mcp_detail}; auto-fix failed: {exc}"
+
+    checks.append(
+        CheckResult(
+            name="noca_mcp_registry",
+            ok=mcp_ok,
+            detail=mcp_detail,
+            fixed=mcp_fixed,
+        )
+    )
+
+    return DoctorReport(checks=checks)
+
+
+__all__ = [
+    "CheckResult",
+    "DEFAULT_NOCA_MCP_REGISTRY_PATH",
+    "DoctorReport",
+    "run_doctor",
+]
