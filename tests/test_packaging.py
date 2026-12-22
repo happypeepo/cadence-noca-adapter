@@ -34,13 +34,15 @@ def test_pyproject_declares_optional_extras() -> None:
     data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
     extras = data["project"]["optional-dependencies"]
 
-    assert "mlx" in extras
-    assert "vad" in extras
-    assert "all" in extras
-    assert "mlx-audio[stt]" in extras["mlx"]
-    assert "onnxruntime" in extras["vad"]
-    assert any("mlx-audio[stt]" in dep for dep in extras["all"])
-    assert any("onnxruntime" in dep for dep in extras["all"])
+    # No in-process MLX extra: upstream mlx-audio cannot run the 3-bit Cadence weights.
+    assert extras == {"vad": ["onnxruntime"]}
+
+
+def test_readme_never_installs_noca_voice_by_bare_pypi_name() -> None:
+    # The name is unclaimed on PyPI, so a bare install would run whoever registers it.
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    bare_install = r"(?:uvx|uv tool install|pip install)\s+['\"]?noca-voice(?!\S* @ git\+)"
+    assert not re.search(bare_install, readme)
 
 
 def test_ci_workflow_valid_yaml_and_required_checks() -> None:

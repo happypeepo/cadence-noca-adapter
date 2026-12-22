@@ -16,6 +16,7 @@ import yaml
 from rich.console import Console
 
 from noca_voice.config import MODEL_SPECS, Settings
+from noca_voice.core import cadence_runtime
 from noca_voice.devex import (
     BM25_MCP_SUMMARY,
     LAUNCHD_LABEL,
@@ -37,6 +38,7 @@ from noca_voice.devex import (
     uninstall_service,
     verify_sha256,
 )
+from noca_voice.devex.init import INSTALL_COMMAND, INSTALL_SOURCE
 from noca_voice.types import ModelSpec, TranscriptResult
 
 
@@ -370,10 +372,10 @@ def test_resolve_mcp_command(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(shutil, "which", which_ephemeral_with_uvx)
     cmd, args, warning = resolve_mcp_command()
     assert cmd == "/opt/bin/uvx"
-    assert args == ("noca-voice", "mcp-serve")
+    assert args == ("--from", INSTALL_SOURCE, "noca-voice", "mcp-serve")
     assert warning is not None
     assert "ephemeral" in warning.lower()
-    assert "uv tool install noca-voice" in warning
+    assert INSTALL_COMMAND in warning
 
     monkeypatch.setattr(
         shutil,
@@ -382,7 +384,7 @@ def test_resolve_mcp_command(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     cmd, args, warning = resolve_mcp_command()
     assert cmd == "/opt/bin/uvx"
-    assert args == ("noca-voice", "mcp-serve")
+    assert args == ("--from", INSTALL_SOURCE, "noca-voice", "mcp-serve")
     assert warning is not None
     assert "not found" in warning.lower()
 
@@ -523,6 +525,9 @@ async def test_run_init_ephemeral_uvx_warns_and_registers_uvx_command(
         return None
 
     monkeypatch.setattr(shutil, "which", fake_which)
+    monkeypatch.setattr(cadence_runtime, "DEFAULT_BIN_DIR", tmp_path)
+    monkeypatch.delenv(cadence_runtime.CADENCE_GGUF_HOST_ENV, raising=False)
+    monkeypatch.delenv(cadence_runtime.TRANSCRIBE_BIN_ENV, raising=False)
     settings = Settings(model_cache_dir=tmp_path / "cache", model_variant="nano-q3-gguf")
     cli = _FakeCLI(sandboxes=[])
     payload = b"gguf-bytes"
@@ -550,12 +555,13 @@ async def test_run_init_ephemeral_uvx_warns_and_registers_uvx_command(
         file_download_fn=fake_file_download,
     )
 
+    assert any("Checked ASR runtime (MISSING)" in step for step in report.steps)
     assert downloaded == [spec.url]
     assert report.mcp_added is True
-    assert any("uv tool install noca-voice" in step for step in report.steps)
+    assert any(INSTALL_COMMAND in step for step in report.steps)
     mcp_add_kwargs = cli.calls[1][2]
     assert mcp_add_kwargs["command"] == "/opt/bin/uvx"
-    assert mcp_add_kwargs["args"] == ("noca-voice", "mcp-serve")
+    assert mcp_add_kwargs["args"] == ("--from", INSTALL_SOURCE, "noca-voice", "mcp-serve")
 
 
 async def test_run_init_idempotent_skill_upload_already_exists_and_other_error(
@@ -824,7 +830,7 @@ async def test_run_doctor_accepts_list_shaped_servers_yaml(tmp_path: Path) -> No
                         "name": "voice-ingress",
                         "command": "/opt/bin/uvx",
                         "execution_host": "host",
-                        "args": ["noca-voice", "mcp-serve"],
+                        "args": ["--from", INSTALL_SOURCE, "noca-voice", "mcp-serve"],
                     }
                 ]
             }
@@ -979,10 +985,10 @@ async def test_run_doctor_fix_uses_resolve_mcp_command_and_idempotent_skill_uplo
     mcp_check = {check.name: check for check in report.checks}["noca_mcp_registry"]
     assert mcp_check.fixed is True
     assert "kept existing" in mcp_check.detail
-    assert "uv tool install noca-voice" in mcp_check.detail
+    assert INSTALL_COMMAND in mcp_check.detail
     mcp_add_kwargs = cli_exists.calls[2][2]
     assert mcp_add_kwargs["command"] == "/opt/bin/uvx"
-    assert mcp_add_kwargs["args"] == ("noca-voice", "mcp-serve")
+    assert mcp_add_kwargs["args"] == ("--from", INSTALL_SOURCE, "noca-voice", "mcp-serve")
 
     cli_perm = _FakeCLI(
         sandboxes=[_FakeSandbox("auto-sbx")],
@@ -1112,18 +1118,29 @@ def test_service_resolve_command_and_install_with_ephemeral_uvx(
         return None
 
     monkeypatch.setattr(shutil, "which", fake_which_ephemeral)
-    assert resolve_service_command() == ("/usr/local/bin/uvx", ("noca-voice", "daemon"))
+    assert resolve_service_command() == (
+        "/usr/local/bin/uvx",
+        ("--from", INSTALL_SOURCE, "noca-voice", "daemon"),
+    )
     assert resolve_service_command(args=("daemon", "--port", "9000")) == (
         "/usr/local/bin/uvx",
-        ("noca-voice", "daemon", "--port", "9000"),
+        ("--from", INSTALL_SOURCE, "noca-voice", "daemon", "--port", "9000"),
     )
 
     plist_path = install_service(platform_name="darwin", home_dir=tmp_path)
     loaded = plistlib.loads(plist_path.read_bytes())
-    assert loaded["ProgramArguments"] == ["/usr/local/bin/uvx", "noca-voice", "daemon"]
+    assert loaded["ProgramArguments"] == [
+        "/usr/local/bin/uvx",
+        "--from",
+        INSTALL_SOURCE,
+        "noca-voice",
+        "daemon",
+    ]
 
     unit_path = install_service(platform_name="linux", home_dir=tmp_path)
-    assert "ExecStart=/usr/local/bin/uvx noca-voice daemon" in unit_path.read_text(encoding="utf-8")
+    assert f"ExecStart=/usr/local/bin/uvx --from {INSTALL_SOURCE} noca-voice daemon" in (
+        unit_path.read_text(encoding="utf-8")
+    )
 
     assert resolve_service_command(executable="/custom/noca-voice") == (
         "/custom/noca-voice",

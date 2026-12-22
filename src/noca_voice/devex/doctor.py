@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import socket
 from collections.abc import Callable
 from pathlib import Path
@@ -14,6 +13,9 @@ from pydantic import BaseModel
 from noca_voice.config import Settings, load_settings, resolve_model_spec
 from noca_voice.devex.init import (
     BM25_MCP_SUMMARY,
+    INSTALL_COMMAND,
+    UVX_ARGS,
+    _default_runtime_check,
     _is_already_exists_error,
     extract_sandbox_name,
     is_ephemeral_uvx_path,
@@ -27,7 +29,7 @@ _REQUIRED_ARG = "mcp-serve"
 _VALID_ARGS: frozenset[tuple[str, ...]] = frozenset(
     {
         (_REQUIRED_ARG,),
-        ("noca-voice", _REQUIRED_ARG),
+        (*UVX_ARGS, _REQUIRED_ARG),
     }
 )
 
@@ -56,21 +58,6 @@ def _default_mic_check() -> tuple[bool, str]:
     from noca_voice.core.audio import check_microphone_access
 
     return check_microphone_access()
-
-
-def _default_runtime_check(settings: Settings) -> tuple[bool, str]:
-    if settings.backend == "mock":
-        return True, "Mock backend configured (no local ASR runtime required)"
-    try:
-        module = importlib.import_module("noca_voice.core.cadence_runtime")
-    except ImportError as exc:
-        return False, f"Cadence runtime module unavailable: {exc}"
-    ok, detail = module.detect_available_runtime(
-        resolve_model_spec(settings.model_variant),
-        mlx_host_bin=settings.cadence_mlx_host_bin,
-        gguf_host_bin=settings.cadence_gguf_host_bin,
-    )
-    return bool(ok), str(detail)
 
 
 def _default_noca_cli() -> Any:
@@ -143,7 +130,8 @@ def _check_mcp_registry(registry_path: Path) -> tuple[bool, str]:
     if not isinstance(args, (list, tuple)) or tuple(args) not in _VALID_ARGS:
         return (
             False,
-            f"'{_SERVER_NAME}' args {args!r} must be ['mcp-serve'] or ['noca-voice', 'mcp-serve']",
+            f"'{_SERVER_NAME}' args {args!r} must be one of "
+            f"{sorted(map(list, _VALID_ARGS))}; run 'noca-voice doctor --fix'",
         )
 
     command = entry.get("command")
@@ -151,7 +139,7 @@ def _check_mcp_registry(registry_path: Path) -> tuple[bool, str]:
         return (
             False,
             f"'{_SERVER_NAME}' uses ephemeral uvx path '{command}'; "
-            "run 'noca-voice doctor --fix' or 'uv tool install noca-voice'",
+            f"run 'noca-voice doctor --fix' or '{INSTALL_COMMAND}'",
         )
 
     return (
