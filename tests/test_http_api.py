@@ -14,6 +14,7 @@ import pytest
 from pydantic import ValidationError
 
 from noca_voice.config import Settings
+from noca_voice.server import http as http_mod
 from noca_voice.server.http import EventBus, ListenRequest, create_app, run_http_server
 from noca_voice.types import TranscriptResult, VoiceEvent, VoiceEventType
 
@@ -227,6 +228,33 @@ async def test_transcriptions_verbose_json_defaults_language_to_en() -> None:
     assert body["language"] == "en"
     assert body["duration"] == 1.0
     assert body["timed_out"] is True
+
+
+@pytest.mark.parametrize("payload", [b"junk", b"", b"RIFF\x00\x00\x00\x00WAVEfmt "])
+async def test_transcriptions_malformed_wav_returns_400_and_cleans_up(payload: bytes) -> None:
+    from noca_voice.core.engine import EngineManager, MockASREngine
+
+    created: list[Path] = []
+    real_write = http_mod._write_temp_audio
+
+    def _spy(data: bytes, suffix: str) -> Path:
+        created.append(real_write(data, suffix))
+        return created[-1]
+
+    app = create_app(
+        settings=Settings(backend="mock"),
+        engine_manager=EngineManager(MockASREngine(), idle_unload_seconds=0),
+    )
+    transport = httpx.ASGITransport(app=app)
+    with patch.object(http_mod, "_write_temp_audio", _spy):
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8091") as c:
+            response = await c.post(
+                "/v1/audio/transcriptions", files={"file": ("bad.wav", payload, "audio/wav")}
+            )
+
+    assert response.status_code == 400
+    assert "WAV" in response.json()["detail"]
+    assert created and not created[0].exists()
 
 
 async def test_transcriptions_invalid_response_format_returns_422() -> None:

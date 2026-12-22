@@ -322,7 +322,13 @@ def test_vad_end_of_speech_after_silence() -> None:
     # 3 silent -> 5 speech (150ms >= 90ms) -> 30 silent (900ms >= 800ms) -> extra frames ignored.
     frames = [silence] * 3 + [speech] * 5 + [silence] * 30 + [speech] * 5
     vad = EndpointingVAD(
-        VADConfig(silence_ms=800, timeout_ms=15000, energy_threshold=0.015, min_speech_ms=90)
+        VADConfig(
+            silence_ms=800,
+            timeout_ms=15000,
+            energy_threshold=0.015,
+            min_speech_ms=90,
+            pre_roll_ms=0,
+        )
     )
     result = vad.capture_utterance(frames)
 
@@ -338,12 +344,36 @@ def test_vad_ignores_brief_click_before_real_speech() -> None:
     speech = _make_pcm_frame(5000, duration_ms=30)
     # Single 30ms click < min_speech_ms=90, followed by silence, then real speech.
     frames = [speech] + [silence] * 5 + [speech] * 4 + [silence] * 27
-    vad = EndpointingVAD(VADConfig(silence_ms=800, timeout_ms=15000, min_speech_ms=90))
+    vad = EndpointingVAD(
+        VADConfig(silence_ms=800, timeout_ms=15000, min_speech_ms=90, pre_roll_ms=0)
+    )
     result = vad.capture_utterance(frames)
 
     assert result.speech_detected is True
     assert result.timed_out is False
     assert result.duration_ms == (4 + 27) * 30
+
+
+def test_vad_keeps_pre_roll_so_soft_onsets_reach_asr() -> None:
+    silence = _make_pcm_frame(0, duration_ms=30)
+    soft = _make_pcm_frame(200, duration_ms=30)  # below threshold, like a quiet "a-" onset
+    speech = _make_pcm_frame(5000, duration_ms=30)
+    frames = [silence] * 20 + [soft] * 4 + [speech] * 4 + [silence] * 27
+    vad = EndpointingVAD(VADConfig(silence_ms=800, timeout_ms=15000, min_speech_ms=90))
+    result = vad.capture_utterance(frames)
+
+    # Default 300 ms pre-roll = the 10 frames before detection: 6 silent + 4 soft.
+    pre = silence * 6 + soft * 4
+    assert result.pcm_16k_mono.startswith(pre + speech * 4)
+    assert result.duration_ms == (10 + 4 + 27) * 30
+
+
+def test_vad_silent_stream_ending_early_is_a_timeout() -> None:
+    # Real mic iterators stop on their own deadline just before timeout_ms is reached.
+    silence = _make_pcm_frame(0, duration_ms=30)
+    result = EndpointingVAD(VADConfig(timeout_ms=15000)).capture_utterance([silence] * 10)
+    assert result.speech_detected is False
+    assert result.timed_out is True
 
 
 def test_vad_timeout_with_fake_clock_and_silence_frames() -> None:
@@ -602,6 +632,25 @@ def test_cadence_protocol_framing_and_errors() -> None:
         server.close()
         with pytest.raises(ConnectionError, match="closed"):
             recv_cadence_msg(client)
+    finally:
+        client.close()
+        server.close()
+
+
+def test_host_structured_error_reply_surfaces_message() -> None:
+    client, server = socket.socketpair()
+    try:
+        session = object.__new__(cadence_runtime_mod.CadenceHostSession)
+        session._lock = threading.Lock()
+        session._closed = False
+        session._sock = client
+        send_cadence_msg(
+            server,
+            {"ok": False, "error": {"message": 'unknown op Some("bogus")', "type": "ValueError"}},
+        )
+        with pytest.raises(RuntimeError) as excinfo:
+            session.transcribe(b"\x00\x00")
+        assert str(excinfo.value) == 'Cadence host transcribe failed: unknown op Some("bogus")'
     finally:
         client.close()
         server.close()

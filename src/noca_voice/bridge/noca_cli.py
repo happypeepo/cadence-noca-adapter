@@ -150,6 +150,42 @@ def _parse_arguments(raw_args: Any) -> dict[str, Any]:
     return {"value": raw_args}
 
 
+def _pending_tool_requests(requests: Any) -> list[dict[str, Any]]:
+    """Flatten NOCA 0.0.1 ``requests[]`` (tool calls under ``payload.approvals``) to feedback dicts.
+
+    Only pending requests carrying tool approvals are returned: free-text questions need
+    ``--message``, which the approve/deny voice loop cannot answer.
+    """
+    if not isinstance(requests, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for req in requests:
+        if not isinstance(req, dict) or req.get("status") != "pending":
+            continue
+        raw_body = req.get("payload")
+        body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
+        approvals = [a for a in body.get("approvals") or [] if isinstance(a, dict)]
+        if not approvals:
+            continue
+        if len(approvals) == 1:
+            tool_name, arguments = approvals[0].get("tool"), approvals[0].get("args")
+        else:
+            tool_name = ", ".join(str(a.get("tool")) for a in approvals)
+            arguments = {
+                "calls": [{"tool": a.get("tool"), "args": a.get("args")} for a in approvals]
+            }
+        out.append(
+            {
+                **req,
+                "request_id": req.get("id") or body.get("request_id"),
+                "tool_name": tool_name,
+                "arguments": arguments,
+                "prompt": body.get("question"),
+            }
+        )
+    return out
+
+
 def _extract_pending_feedback(payload: dict[str, Any]) -> list[PendingFeedback]:
     candidates: list[dict[str, Any]] = []
     for key in _FEEDBACK_LIST_KEYS:
@@ -164,6 +200,7 @@ def _extract_pending_feedback(payload: dict[str, Any]) -> list[PendingFeedback]:
             candidates.append(val)
         elif isinstance(val, list):
             candidates.extend(item for item in val if isinstance(item, dict))
+    candidates.extend(_pending_tool_requests(payload.get("requests")))
 
     seen_ids: set[str] = set()
     parsed: list[PendingFeedback] = []
@@ -229,8 +266,14 @@ class NocaCLI:
         result = await self._run(full_args, timeout=timeout)
         stdout = result.stdout.strip()
         if not stdout:
+            stderr = result.stderr.strip()
+            msg = (
+                f"NOCA CLI returned no JSON for {' '.join(result.command)}: {stderr}"
+                if stderr
+                else f"NOCA CLI returned empty stdout for JSON command: {' '.join(result.command)}"
+            )
             raise NocaCLIError(
-                f"NOCA CLI returned empty stdout for JSON command: {' '.join(result.command)}",
+                msg,
                 returncode=result.returncode,
                 stderr=result.stderr,
                 command=result.command,
@@ -245,9 +288,38 @@ class NocaCLI:
                 command=result.command,
             ) from exc
 
+    async def _run_json_or_ok(
+        self, args: Sequence[str], *, timeout: float | None = None
+    ) -> dict[str, Any]:
+        """Run a command with ``--output json``, accepting plain-text stdout on exit 0."""
+        args_list = list(args)
+        if "--" in args_list:
+            sep = args_list.index("--")
+            full_args = [*args_list[:sep], "--output", "json", *args_list[sep:]]
+        else:
+            full_args = [*args_list, "--output", "json"]
+
+        result = await self._run(full_args, timeout=timeout)
+        stdout = result.stdout.strip()
+        if not stdout:
+            stderr = result.stderr.strip()
+            if stderr:  # NOCA reports some failures (e.g. "not linked to a VM") with exit 0
+                raise NocaCLIError(
+                    f"NOCA CLI failed for {' '.join(result.command)}: {stderr}",
+                    returncode=result.returncode,
+                    stderr=result.stderr,
+                    command=result.command,
+                )
+            return {"ok": True, "output": ""}
+        try:
+            data = json.loads(stdout)
+        except json.JSONDecodeError:
+            return {"ok": True, "output": stdout}
+        return _ensure_dict(data, context=" ".join(args_list[:2]), command=result.command)
+
     async def version(self) -> str:
         """Return the installed ``noca`` CLI version string."""
-        result = await self._run(["--version"])
+        result = await self._run(["version"])
         return result.stdout.strip() or result.stderr.strip()
 
     async def sandbox_list(self) -> list[SandboxInfo]:
@@ -307,17 +379,17 @@ class NocaCLI:
         approve_tools: bool = False,
     ) -> dict[str, Any]:
         """Start a task in ``sandbox``."""
-        cmd_args = ["task", "start", "--sandbox", sandbox, "--task-id", task_id]
+        cmd_args = ["task", "start", sandbox, "--task-id", task_id]
         if query is not None:
             cmd_args.extend(["--query", query])
         if approve_tools:
             cmd_args.append("--approve-tools")
-        data = await self._run_json(cmd_args)
-        return _ensure_dict(data, context="task start", command=(self.binary, *cmd_args))
+        # NOCA 0.0.1 prints plain text (e.g. "Responded") even with --output json.
+        return await self._run_json_or_ok(cmd_args)
 
     async def task_status(self, sandbox: str, task_id: str) -> TaskStatus:
         """Fetch and normalize task status and pending approval requests."""
-        cmd_args = ["task", "status", "--sandbox", sandbox, "--task-id", task_id]
+        cmd_args = ["task", "status", sandbox, "--task-id", task_id]
         data = await self._run_json(cmd_args)
         payload = _ensure_dict(data, context="task status", command=(self.binary, *cmd_args))
         raw_status = str(payload.get("state") or payload.get("status") or "").strip()
@@ -351,7 +423,6 @@ class NocaCLI:
         cmd_args = [
             "task",
             "respond",
-            "--sandbox",
             sandbox,
             "--task-id",
             task_id,
@@ -363,20 +434,17 @@ class NocaCLI:
         elif message is not None:
             cmd_args.extend(["--message", message])
 
-        data = await self._run_json(cmd_args)
-        return _ensure_dict(data, context="task respond", command=(self.binary, *cmd_args))
+        return await self._run_json_or_ok(cmd_args)
 
     async def task_stop(self, sandbox: str, task_id: str) -> dict[str, Any]:
         """Stop an active task immediately."""
-        cmd_args = ["task", "stop", "--sandbox", sandbox, "--task-id", task_id]
-        data = await self._run_json(cmd_args)
-        return _ensure_dict(data, context="task stop", command=(self.binary, *cmd_args))
+        cmd_args = ["task", "stop", sandbox, "--task-id", task_id]
+        return await self._run_json_or_ok(cmd_args)
 
     async def task_pause(self, sandbox: str, task_id: str) -> dict[str, Any]:
         """Pause an active task."""
-        cmd_args = ["task", "pause", "--sandbox", sandbox, "--task-id", task_id]
-        data = await self._run_json(cmd_args)
-        return _ensure_dict(data, context="task pause", command=(self.binary, *cmd_args))
+        cmd_args = ["task", "pause", sandbox, "--task-id", task_id]
+        return await self._run_json_or_ok(cmd_args)
 
     async def mcp_add(
         self,
@@ -393,6 +461,8 @@ class NocaCLI:
             "mcp",
             "add",
             name,
+            "--command",
+            command,
             "--summary",
             summary,
             "--execution-host",
@@ -400,9 +470,9 @@ class NocaCLI:
         ]
         if replace:
             cmd_args.append("--replace")
-        cmd_args.extend(["--", command, *(str(arg) for arg in args)])
-        data = await self._run_json(cmd_args)
-        return _ensure_dict(data, context="mcp add", command=(self.binary, *cmd_args))
+        if args:
+            cmd_args.extend(["--", *(str(arg) for arg in args)])
+        return await self._run_json_or_ok(cmd_args)
 
     async def mcp_check(
         self,
@@ -421,18 +491,24 @@ class NocaCLI:
     async def sandbox_mcp_sync(self, sandbox: str) -> dict[str, Any]:
         """Synchronize registered MCP servers into ``sandbox``."""
         cmd_args = ["sandbox", "mcp", "sync", sandbox]
-        data = await self._run_json(cmd_args)
-        return _ensure_dict(data, context="sandbox mcp sync", command=(self.binary, *cmd_args))
+        return await self._run_json_or_ok(cmd_args)
 
     async def sandbox_skill_upload(self, sandbox: str, skill_dir: Path) -> dict[str, Any]:
-        """Upload a skill directory into ``sandbox``."""
+        """Upload a skill directory into ``sandbox``, treating existing destination as ok."""
         cmd_args = ["sandbox", "skill", "upload", sandbox, str(skill_dir)]
-        data = await self._run_json(cmd_args)
-        return _ensure_dict(
-            data,
-            context="sandbox skill upload",
-            command=(self.binary, *cmd_args),
-        )
+        try:
+            return await self._run_json_or_ok(cmd_args)
+        except NocaCLIError as exc:
+            detail = exc.stderr.strip() or str(exc)
+            if "already exists" in f"{exc.stderr}\n{exc}".lower():
+                return {
+                    "ok": True,
+                    "already_exists": True,
+                    "sandbox": sandbox,
+                    "skill_dir": str(skill_dir),
+                    "detail": detail,
+                }
+            raise
 
 
 __all__ = [

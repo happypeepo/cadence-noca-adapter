@@ -19,6 +19,10 @@ DEFAULT_BLOCK_MS = 30
 BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH_BYTES
 
 
+class AudioDecodeError(ValueError):
+    """Raised when an audio file cannot be decoded to 16 kHz mono PCM."""
+
+
 def pcm_duration_ms(num_bytes: int) -> int:
     """Return the duration in milliseconds for 16kHz 16-bit mono PCM bytes."""
     if num_bytes <= 0:
@@ -67,11 +71,14 @@ def read_pcm_from_file(path: Path) -> bytes:
     if not is_wav:
         return raw
 
-    with wave.open(str(file_path), "rb") as wf:
-        n_channels = wf.getnchannels()
-        sample_width = wf.getsampwidth()
-        framerate = wf.getframerate()
-        frames = wf.readframes(wf.getnframes())
+    try:
+        with wave.open(str(file_path), "rb") as wf:
+            n_channels = wf.getnchannels()
+            sample_width = wf.getsampwidth()
+            framerate = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+    except (wave.Error, EOFError) as exc:
+        raise AudioDecodeError(f"Malformed WAV file: {exc or type(exc).__name__}") from exc
 
     if not frames:
         return b""
@@ -83,7 +90,7 @@ def read_pcm_from_file(path: Path) -> bytes:
     elif sample_width == 4:
         samples = np.frombuffer(frames, dtype="<i4").astype(np.float64) / 65536.0
     else:
-        raise ValueError(f"Unsupported WAV sample width: {sample_width} bytes")
+        raise AudioDecodeError(f"Unsupported WAV sample width: {sample_width} bytes")
 
     if n_channels > 1:
         usable = (samples.size // n_channels) * n_channels
@@ -299,6 +306,7 @@ __all__ = [
     "SAMPLE_RATE",
     "SAMPLE_WIDTH_BYTES",
     "AudioCapture",
+    "AudioDecodeError",
     "AudioRingBuffer",
     "check_microphone_access",
     "compute_rms",

@@ -43,10 +43,19 @@ def _ok(stdout: Any, *, command: tuple[str, ...] = ("noca",)) -> CommandResult:
 
 
 async def test_noca_cli_version() -> None:
-    runner = FakeRunner([_ok("noca 0.4.2\n")])
+    runner = FakeRunner(
+        [
+            _ok(
+                "noca 0.0.1 (commit: 9f8e5467dd15b950cb00017c225e88d0e4275787, "
+                "built: 2026-12-16T19:55:22Z)\n"
+            )
+        ]
+    )
     cli = NocaCLI(runner=runner)
-    assert await cli.version() == "noca 0.4.2"
-    assert runner.calls == [(("noca", "--version"), None)]
+    assert await cli.version() == (
+        "noca 0.0.1 (commit: 9f8e5467dd15b950cb00017c225e88d0e4275787, built: 2026-12-16T19:55:22Z)"
+    )
+    assert runner.calls == [(("noca", "version"), None)]
 
 
 @pytest.mark.parametrize(
@@ -87,6 +96,101 @@ async def test_sandbox_list_variants(payload: Any) -> None:
     assert sandboxes[0].active_task_id == "task-7"
 
 
+async def test_sandbox_list_real_fixture() -> None:
+    raw = (Path(__file__).parent / "fixtures" / "noca_sandbox_list.json").read_text(
+        encoding="utf-8"
+    )
+    runner = FakeRunner([_ok(raw)])
+    cli = NocaCLI(runner=runner)
+    sandboxes = await cli.sandbox_list()
+    assert runner.calls == [(("noca", "sandbox", "list", "--output", "json"), None)]
+    assert len(sandboxes) == 1
+    assert sandboxes[0].name == "cadence-voice"
+    assert sandboxes[0].state == "ready"
+    assert sandboxes[0].interface == "regular"
+    assert sandboxes[0].linked_vm is None
+    assert sandboxes[0].active_task_id is None
+
+
+async def test_task_status_real_awaiting_feedback_fixture() -> None:
+    raw = (Path(__file__).parent / "fixtures" / "noca_task_status_awaiting.json").read_text(
+        encoding="utf-8"
+    )
+    data = json.loads(raw)
+    answered = json.loads(raw)["requests"][0] | {"id": "request-old", "status": "answered"}
+    question = {"id": "request-q", "status": "pending", "payload": {"question": "Which dir?"}}
+    data["requests"] += [answered, question]
+    cli = NocaCLI(runner=FakeRunner([_ok(json.dumps(data))]))
+
+    status = await cli.task_status("cadence-voice", "p6-approve-1")
+
+    assert status.state == "awaiting_feedback"
+    assert len(status.pending_feedback) == 1  # answered + free-text-only requests skipped
+    fb = status.pending_feedback[0]
+    assert fb.request_id == "request-c332a625185148aaaf5623ffcf3b2317"
+    assert fb.tool_name == "terminal"
+    assert fb.arguments == {"command": "run", "content": "uname -a"}
+    assert fb.prompt == "Approve or deny these tool calls before continuing."
+
+
+async def test_task_status_multiple_approvals_in_one_request() -> None:
+    payload = {
+        "state": "awaiting_feedback",
+        "requests": [
+            {
+                "id": "r1",
+                "status": "pending",
+                "payload": {
+                    "approvals": [
+                        {"tool": "terminal", "args": {"content": "ls"}},
+                        {"tool": "files", "args": {"path": "/tmp"}},
+                    ]
+                },
+            }
+        ],
+    }
+    cli = NocaCLI(runner=FakeRunner([_ok(payload)]))
+    [fb] = (await cli.task_status("box", "t1")).pending_feedback
+    assert fb.tool_name == "terminal, files"
+    assert fb.arguments == {
+        "calls": [
+            {"tool": "terminal", "args": {"content": "ls"}},
+            {"tool": "files", "args": {"path": "/tmp"}},
+        ]
+    }
+
+
+async def test_task_commands_accept_real_plain_text_output() -> None:
+    cli = NocaCLI(
+        runner=FakeRunner(
+            [
+                _ok("Started harness task t1 in sandbox box"),
+                _ok("Responded"),
+                _ok("Starting"),
+                _ok("Stopped"),
+            ]
+        )
+    )
+    assert (await cli.task_start("box", "t1", "q"))["ok"] is True
+    assert (await cli.task_respond("box", "t1", "r1", decision="approve")) == {
+        "ok": True,
+        "output": "Responded",
+    }
+    assert (await cli.task_pause("box", "t1"))["ok"] is True
+    assert (await cli.task_stop("box", "t1"))["ok"] is True
+
+
+async def test_sandbox_list_prefers_state_over_status() -> None:
+    payload = {
+        "sandboxes": [{"id": "s1", "name": "s1", "state": "ready", "status": "pending"}],
+        "bindings": [],
+    }
+    runner = FakeRunner([_ok(payload)])
+    cli = NocaCLI(runner=runner)
+    sandboxes = await cli.sandbox_list()
+    assert sandboxes[0].state == "ready"
+
+
 async def test_sandbox_list_malformed_raises() -> None:
     runner = FakeRunner([_ok({"unexpected": []}), _ok(["not-a-dict"]), _ok([{"state": "running"}])])
     cli = NocaCLI(runner=runner)
@@ -118,7 +222,6 @@ async def test_task_lifecycle_argv_construction() -> None:
             "/opt/bin/noca",
             "task",
             "start",
-            "--sandbox",
             "box",
             "--task-id",
             "t1",
@@ -132,7 +235,6 @@ async def test_task_lifecycle_argv_construction() -> None:
             "/opt/bin/noca",
             "task",
             "stop",
-            "--sandbox",
             "box",
             "--task-id",
             "t1",
@@ -143,7 +245,6 @@ async def test_task_lifecycle_argv_construction() -> None:
             "/opt/bin/noca",
             "task",
             "pause",
-            "--sandbox",
             "box",
             "--task-id",
             "t1",
@@ -154,7 +255,6 @@ async def test_task_lifecycle_argv_construction() -> None:
             "/opt/bin/noca",
             "task",
             "respond",
-            "--sandbox",
             "box",
             "--task-id",
             "t1",
@@ -169,7 +269,6 @@ async def test_task_lifecycle_argv_construction() -> None:
             "/opt/bin/noca",
             "task",
             "respond",
-            "--sandbox",
             "box",
             "--task-id",
             "t1",
@@ -192,7 +291,6 @@ async def test_task_start_defaults_and_respond_validation() -> None:
         "noca",
         "task",
         "start",
-        "--sandbox",
         "box",
         "--task-id",
         "t1",
@@ -297,7 +395,6 @@ async def test_task_status_pending_feedback_shapes(
                 "noca",
                 "task",
                 "status",
-                "--sandbox",
                 "box",
                 "--task-id",
                 "task-42",
@@ -342,12 +439,14 @@ async def test_mcp_and_sandbox_argv_separator_ordering() -> None:
 
     mcp_add_argv = runner.calls[0][0]
     sep_idx = mcp_add_argv.index("--")
+    assert "--command" in mcp_add_argv[:sep_idx]
+    assert mcp_add_argv[mcp_add_argv.index("--command") + 1] == "noca-voice"
     assert "--summary" in mcp_add_argv[:sep_idx]
     assert "--execution-host" in mcp_add_argv[:sep_idx]
     assert "--replace" in mcp_add_argv[:sep_idx]
     assert "--output" in mcp_add_argv[:sep_idx]
     assert "json" in mcp_add_argv[:sep_idx]
-    assert mcp_add_argv[sep_idx + 1 :] == ("noca-voice", "mcp-serve")
+    assert mcp_add_argv[sep_idx + 1 :] == ("mcp-serve",)
 
     assert runner.calls[1] == (
         (
@@ -377,10 +476,96 @@ async def test_mcp_and_sandbox_argv_separator_ordering() -> None:
     )
 
 
+async def test_mcp_add_and_sync_accept_plain_text_stdout() -> None:
+    add_text = (
+        'MCP server "voice-ingress" registered. '
+        "Run noca sandbox mcp sync <target> for an existing sandbox.\n"
+    )
+    sync_text = "local MCP policy and discovery synchronized for cadence-voice\n"
+    runner = FakeRunner([_ok(add_text), _ok(sync_text)])
+    cli = NocaCLI(runner=runner)
+
+    add_res = await cli.mcp_add(
+        "voice-ingress",
+        command="/Users/alice/.local/bin/noca-voice",
+        args=("mcp-serve",),
+        summary="Voice ingress",
+        execution_host="host",
+        replace=True,
+    )
+    sync_res = await cli.sandbox_mcp_sync("cadence-voice")
+    assert add_res["ok"] is True
+    assert "registered" in add_res["output"]
+    assert sync_res["ok"] is True
+    assert "synchronized" in sync_res["output"]
+
+
+async def test_skill_upload_duplicate_is_idempotent() -> None:
+    dup_stderr = (
+        "Error: Upload destination already exists: /app/skills/noca-voice-ingress; "
+        "choose a different destination or skill name (no files transferred)\n"
+    )
+    runner = FakeRunner(
+        [
+            CommandResult(
+                command=(
+                    "noca",
+                    "sandbox",
+                    "skill",
+                    "upload",
+                    "cadence-voice",
+                    "/skills/noca-voice-ingress",
+                    "--output",
+                    "json",
+                ),
+                returncode=1,
+                stdout="",
+                stderr=dup_stderr,
+            ),
+            CommandResult(
+                command=(
+                    "noca",
+                    "sandbox",
+                    "skill",
+                    "upload",
+                    "cadence-voice",
+                    "/skills/other",
+                    "--output",
+                    "json",
+                ),
+                returncode=1,
+                stdout="",
+                stderr="Error: permission denied\n",
+            ),
+        ]
+    )
+    cli = NocaCLI(runner=runner)
+
+    res = await cli.sandbox_skill_upload("cadence-voice", Path("/skills/noca-voice-ingress"))
+    assert res["ok"] is True
+    assert res["already_exists"] is True
+    assert "Upload destination already exists" in res["detail"]
+
+    with pytest.raises(NocaCLIError, match="permission denied"):
+        await cli.sandbox_skill_upload("cadence-voice", Path("/skills/other"))
+
+
 async def test_cli_error_handling() -> None:
     runner = FakeRunner(
         [
             CommandResult(command=("noca", "task", "stop"), returncode=2, stdout="", stderr="boom"),
+            CommandResult(
+                command=("noca", "task", "status", "cadence-voice", "--task-id", "nope"),
+                returncode=1,
+                stdout="",
+                stderr="Error: noca-agent: task_not_found: task_not_found\n",
+            ),
+            CommandResult(
+                command=("noca", "task", "start", "cadence-voice", "--task-id", "t1"),
+                returncode=0,
+                stdout="",
+                stderr="Error: sandbox cadence-voice is not linked to a VM\n",
+            ),
             _ok("{not json"),
             _ok(""),
             _ok(["not-a-dict"]),
@@ -393,14 +578,22 @@ async def test_cli_error_handling() -> None:
     assert exc_info.value.returncode == 2
     assert exc_info.value.stderr == "boom"
 
+    with pytest.raises(NocaCLIError, match="task_not_found") as exc_info2:
+        await cli.task_status("cadence-voice", "nope")
+    assert exc_info2.value.returncode == 1
+    assert "invalid JSON" not in str(exc_info2.value)
+
+    with pytest.raises(NocaCLIError, match="not linked to a VM"):
+        await cli.task_start("cadence-voice", "t1")
+
     with pytest.raises(NocaCLIError, match="invalid JSON"):
-        await cli.task_stop("box", "t1")
+        await cli.task_status("box", "t1")
 
     with pytest.raises(NocaCLIError, match="empty stdout"):
-        await cli.task_stop("box", "t1")
+        await cli.task_status("box", "t1")
 
     with pytest.raises(NocaCLIError, match="Expected JSON object"):
-        await cli.task_stop("box", "t1")
+        await cli.task_status("box", "t1")
 
 
 async def test_asyncio_subprocess_runner_exec_only_and_not_found(
@@ -443,7 +636,6 @@ async def test_asyncio_subprocess_runner_exec_only_and_not_found(
         "noca",
         "task",
         "pause",
-        "--sandbox",
         "box",
         "--task-id",
         "t1",
@@ -491,8 +683,8 @@ async def test_barge_in_handler_actions_and_events() -> None:
     assert await handler.handle_transcript("box", "t1", "pause") == "pause"
 
     assert [cmd for cmd, _ in runner.calls] == [
-        ("noca", "task", "stop", "--sandbox", "box", "--task-id", "t1", "--output", "json"),
-        ("noca", "task", "pause", "--sandbox", "box", "--task-id", "t1", "--output", "json"),
+        ("noca", "task", "stop", "box", "--task-id", "t1", "--output", "json"),
+        ("noca", "task", "pause", "box", "--task-id", "t1", "--output", "json"),
     ]
     assert [ev for ev, _ in events] == ["barge_in", "barge_in"]
     assert events[0][1]["action"] == "stop"

@@ -1,0 +1,32 @@
+{
+  "sandboxes": [
+    {
+      "id": "cadence-voice",
+      "name": "cadence-voice",
+      "state": "ready",
+      "interface": "regular",
+      "image": "noca-ubuntu-24.04",
+      "region": "local",
+      "gateway": "noca-00ef5c270d4c",
+      "gateway_endpoint": "https://127.0.0.1:8080",
+      "workspace": "default",
+      "openshell_object_id": "ef38f8d5-c622-4b1c-8417-e7a02f60386d",
+      "sandbox_package": "noca-ubuntu-24.04",
+      "openshell_version": "v0.1.4",
+      "agent_version": "v0.1.4",
+      "agent_runtime": "native",
+      "parser_enabled": false,
+      "agent": "noca-agent",
+      "last_error": "",
+      "vcpus": 8,
+      "ram_gib": 16,
+      "disk_gib": 80,
+      "bridge_port": 8765,
+      "created_at": "2026-12-21T17:16:26.272659+05:30",
+      "updated_at": "2026-12-21T17:22:27.216978+05:30",
+      "state_entered": "2026-12-21T17:22:27.216978+05:30",
+      "last_refresh_at": "2026-12-21T17:22:27.216978+05:30"
+    }
+  ],
+  "bindings": []
+}
