@@ -127,7 +127,6 @@ def test_resolve_model_spec_platform_selection_3bit_only() -> None:
     assert mac == MODEL_SPECS["nano-q3-mlx"]
     assert mac.sha256 == "26eb9715c85af4138a426fa08010ba0635a18ed835710568f6d6b343d5daa598"
     assert mac.size_bytes == 217613190
-    assert mac.cache_limit_mb == 12
     assert len(mac.supporting_files) == 7
     assert mac.supporting_files["config.json"] == (
         "9ce461272937e681a3903784e0ff92a8cf2ba7feb526eda410ab2810cf072d89"

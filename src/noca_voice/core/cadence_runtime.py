@@ -1,11 +1,8 @@
-"""Wire-compatible local 3-bit Cadence ASR runtimes (MLX host, mlx-audio, GGUF host, CLI)."""
+"""Wire-compatible local 3-bit Cadence ASR runtimes (MLX host, GGUF host, CLI)."""
 
 from __future__ import annotations
 
 import contextlib
-import gc
-import importlib
-import importlib.util
 import json
 import os
 import shutil
@@ -38,6 +35,11 @@ CADENCE_GGUF_HOST_ENV = "NOCA_VOICE_CADENCE_GGUF_HOST"
 TRANSCRIBE_BIN_ENV = "NOCA_VOICE_TRANSCRIBE_BIN"
 DEFAULT_BIN_DIR = Path("~/.cache/noca-voice/bin")
 MACOS_CADENCE_APP_MLX_HOST = Path("/Applications/Cadence.app/Contents/MacOS/cadence-engine-host")
+_MLX_HOST_MISSING = (
+    "Cadence.app is required for nano-q3-mlx: `cadence-engine-host` was not found. Install it "
+    "from https://github.com/happypeepo/Cadence/releases into /Applications (or set "
+    "NOCA_VOICE_CADENCE_MLX_HOST to the binary)."
+)
 
 
 @runtime_checkable
@@ -186,32 +188,18 @@ def find_transcribe_cli(override: Path | None = None) -> Path | None:
     return _find_binary(override, TRANSCRIBE_BIN_ENV, "transcribe")
 
 
-def _mlx_audio_available() -> bool:
-    try:
-        return importlib.util.find_spec("mlx_audio") is not None
-    except (ImportError, ModuleNotFoundError, ValueError):
-        return False
-
-
 def detect_available_runtime(
     spec: ModelSpec,
     *,
     mlx_host_bin: Path | None = None,
     gguf_host_bin: Path | None = None,
 ) -> tuple[bool, str]:
-    """Check whether a local runtime is available for ``spec`` without importing MLX."""
+    """Check whether a local runtime is available for ``spec``."""
     if spec.variant == "nano-q3-mlx":
         host = find_cadence_mlx_host(mlx_host_bin)
         if host is not None:
             return True, f"cadence-engine-host ({host})"
-        if _mlx_audio_available():
-            return True, "mlx-audio (in-process MLX runtime)"
-        return (
-            False,
-            "No MLX runtime found for nano-q3-mlx. Install `noca-voice[mlx]` on Apple Silicon "
-            "or install `cadence-engine-host` (set NOCA_VOICE_CADENCE_MLX_HOST or place in "
-            "~/.cache/noca-voice/bin/).",
-        )
+        return False, _MLX_HOST_MISSING
 
     host = find_cadence_gguf_host(gguf_host_bin)
     if host is not None:
@@ -448,77 +436,6 @@ class CadenceHostSession:
                     tmpdir.cleanup()
 
 
-def _set_mlx_cache_limit(mx: Any, limit_bytes: int) -> None:
-    fn = getattr(mx, "set_cache_limit", None)
-    if callable(fn):
-        fn(limit_bytes)
-        return
-    metal = getattr(mx, "metal", None)
-    metal_fn = getattr(metal, "set_cache_limit", None) if metal is not None else None
-    if callable(metal_fn):
-        metal_fn(limit_bytes)
-
-
-def _clear_mlx_cache(mx: Any) -> None:
-    fn = getattr(mx, "clear_cache", None)
-    if callable(fn):
-        fn()
-        return
-    metal = getattr(mx, "metal", None)
-    metal_fn = getattr(metal, "clear_cache", None) if metal is not None else None
-    if callable(metal_fn):
-        metal_fn()
-
-
-class MLXAudioSession:
-    """In-process ``mlx-audio`` session for ``nano-q3-mlx`` on Apple Silicon."""
-
-    def __init__(
-        self,
-        model_dir: Path,
-        *,
-        cache_limit_mb: int | None = 12,
-        mx_module: Any | None = None,
-        stt_module: Any | None = None,
-    ) -> None:
-        self._model_dir = Path(model_dir)
-        self._mx: Any = mx_module if mx_module is not None else importlib.import_module("mlx.core")
-        stt: Any = (
-            stt_module if stt_module is not None else importlib.import_module("mlx_audio.stt")
-        )
-        if cache_limit_mb is not None:
-            _set_mlx_cache_limit(self._mx, cache_limit_mb * 1024 * 1024)
-        self._model: Any = stt.load(str(self._model_dir))
-        self._lock = threading.Lock()
-        self._closed = False
-
-    def transcribe(self, pcm_16k_mono: bytes, language: str = "en") -> str:
-        """Transcribe int16 PCM via ``mlx-audio`` using clean transcript mode when supported."""
-        with self._lock:
-            if self._closed or self._model is None:
-                raise RuntimeError("MLXAudioSession is closed")
-            audio = _pcm16_to_float32_array(pcm_16k_mono)
-            try:
-                out = self._model.generate(audio, language=language, transcript_mode="clean")
-            except TypeError:
-                out = self._model.generate(audio, language=language)
-        text = getattr(out, "text", out)
-        return str(text).strip()
-
-    def close(self) -> None:
-        """Release the loaded model, clear the MLX buffer cache, and run ``gc.collect()``."""
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._model = None
-            mx = self._mx
-            self._mx = None
-        if mx is not None:
-            _clear_mlx_cache(mx)
-        gc.collect()
-
-
 class TranscribeCLISession:
     """Subprocess fallback session invoking the patched ``transcribe`` GGUF CLI."""
 
@@ -600,13 +517,7 @@ def load_cadence_runtime(
         host = find_cadence_mlx_host(mlx_host_bin)
         if host is not None:
             return CadenceHostSession(host, resolved_dir, spec.variant)
-        if _mlx_audio_available():
-            return MLXAudioSession(resolved_dir, cache_limit_mb=spec.cache_limit_mb)
-        raise RuntimeError(
-            "No MLX runtime available for nano-q3-mlx. Install `noca-voice[mlx]` on Apple "
-            "Silicon or install `cadence-engine-host` (set NOCA_VOICE_CADENCE_MLX_HOST or "
-            "place in ~/.cache/noca-voice/bin/)."
-        )
+        raise RuntimeError(_MLX_HOST_MISSING)
 
     host = find_cadence_gguf_host(gguf_host_bin)
     if host is not None:
@@ -631,7 +542,6 @@ __all__ = [
     "MAX_HEADER_BYTES",
     "TRANSCRIBE_BIN_ENV",
     "CadenceHostSession",
-    "MLXAudioSession",
     "RuntimeSession",
     "TranscribeCLISession",
     "detect_available_runtime",

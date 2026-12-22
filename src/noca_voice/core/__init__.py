@@ -15,7 +15,6 @@ from noca_voice.core.audio import (
 )
 from noca_voice.core.cadence_runtime import (
     CadenceHostSession,
-    MLXAudioSession,
     RuntimeSession,
     TranscribeCLISession,
     detect_available_runtime,
@@ -49,7 +48,6 @@ __all__ = [
     "CadenceLocalEngine",
     "EndpointingVAD",
     "EngineManager",
-    "MLXAudioSession",
     "MockASREngine",
     "RuntimeSession",
     "SpeechDetector",

@@ -61,7 +61,6 @@ class ModelSpec(BaseModel):
     size_bytes: int
     license: str
     supporting_files: dict[str, str] = Field(default_factory=dict)
-    cache_limit_mb: int | None = None
 
     def supporting_file_url(self, filename: str) -> str:
         """Return the Hugging Face download URL for a supporting file in ``repo_id``."""

@@ -34,7 +34,6 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         sha256="26eb9715c85af4138a426fa08010ba0635a18ed835710568f6d6b343d5daa598",
         size_bytes=217613190,
         license="PolyForm-Noncommercial-1.0.0 (upstream CohereLabs base: Apache-2.0)",
-        cache_limit_mb=12,
         supporting_files={
             "config.json": "9ce461272937e681a3903784e0ff92a8cf2ba7feb526eda410ab2810cf072d89",
             "generation_config.json": (

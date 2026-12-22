@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import builtins
 import gc
-import importlib.util
 import io
 import json
 import math
@@ -36,7 +35,6 @@ from noca_voice.core import (
     CadenceLocalEngine,
     EndpointingVAD,
     EngineManager,
-    MLXAudioSession,
     MockASREngine,
     RuntimeSession,
     SpeechDetector,
@@ -677,7 +675,6 @@ def test_runtime_discovery_and_detection(
     monkeypatch.delenv(cadence_runtime_mod.CADENCE_MLX_HOST_ENV, raising=False)
     monkeypatch.delenv(cadence_runtime_mod.CADENCE_GGUF_HOST_ENV, raising=False)
     monkeypatch.delenv(cadence_runtime_mod.TRANSCRIBE_BIN_ENV, raising=False)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
 
     assert find_cadence_mlx_host() is None
     assert find_cadence_gguf_host() is None
@@ -698,17 +695,8 @@ def test_runtime_discovery_and_detection(
     monkeypatch.delenv(cadence_runtime_mod.CADENCE_MLX_HOST_ENV, raising=False)
     ok_missing, detail_missing = detect_available_runtime(mlx_spec)
     assert ok_missing is False
-    assert "noca-voice[mlx]" in detail_missing
+    assert "Cadence.app is required" in detail_missing
     assert "cadence-engine-host" in detail_missing
-
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name: object() if name == "mlx_audio" else None,
-    )
-    ok_mlx_audio, detail_mlx_audio = detect_available_runtime(mlx_spec)
-    assert ok_mlx_audio is True
-    assert "mlx-audio" in detail_mlx_audio
 
     ok_cli, detail_cli = detect_available_runtime(gguf_spec)
     assert ok_cli is True
@@ -758,13 +746,12 @@ def test_cadence_local_engine_missing_runtime_errors(
     monkeypatch.setattr(cadence_runtime_mod, "find_cadence_mlx_host", lambda override=None: None)
     monkeypatch.setattr(cadence_runtime_mod, "find_cadence_gguf_host", lambda override=None: None)
     monkeypatch.setattr(cadence_runtime_mod, "find_transcribe_cli", lambda override=None: None)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
 
     _touch_complete_model_bundle(tmp_path, MODEL_SPECS["nano-q3-mlx"])
     _touch_complete_model_bundle(tmp_path, MODEL_SPECS["nano-q3-gguf"])
 
     mlx_engine = CadenceLocalEngine(model_variant="nano-q3-mlx", model_cache_dir=tmp_path)
-    with pytest.raises(RuntimeError, match="noca-voice\\[mlx\\]"):
+    with pytest.raises(RuntimeError, match="Cadence.app is required"):
         mlx_engine.load()
 
     gguf_engine = CadenceLocalEngine(model_variant="nano-q3-gguf", model_cache_dir=tmp_path)
@@ -790,16 +777,6 @@ def test_load_cadence_runtime_priority(
         def close(self) -> None:
             return None
 
-    class _FakeMLX:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            calls.append(("mlx", args, kwargs))
-
-        def transcribe(self, pcm_16k_mono: bytes, language: str = "en") -> str:
-            return "mlx"
-
-        def close(self) -> None:
-            return None
-
     class _FakeCLI:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             calls.append(("cli", args, kwargs))
@@ -811,30 +788,22 @@ def test_load_cadence_runtime_priority(
             return None
 
     monkeypatch.setattr(cadence_runtime_mod, "CadenceHostSession", _FakeHost)
-    monkeypatch.setattr(cadence_runtime_mod, "MLXAudioSession", _FakeMLX)
     monkeypatch.setattr(cadence_runtime_mod, "TranscribeCLISession", _FakeCLI)
 
     fake_mlx_host = tmp_path / "cadence-engine-host"
     fake_gguf_host = tmp_path / "cadence-gguf-host"
     fake_cli = tmp_path / "transcribe"
 
-    # MLX prefers cadence-engine-host over mlx-audio.
+    # MLX uses cadence-engine-host.
     monkeypatch.setattr(
         cadence_runtime_mod,
         "find_cadence_mlx_host",
         lambda override=None: fake_mlx_host,
     )
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
     session = load_cadence_runtime(mlx_dir, MODEL_SPECS["nano-q3-mlx"])
     assert isinstance(session, RuntimeSession)
     assert calls[-1][0] == "host"
     assert calls[-1][1] == (fake_mlx_host, mlx_dir, "nano-q3-mlx")
-
-    # MLX falls back to mlx-audio when host is absent.
-    monkeypatch.setattr(cadence_runtime_mod, "find_cadence_mlx_host", lambda override=None: None)
-    load_cadence_runtime(mlx_dir, MODEL_SPECS["nano-q3-mlx"])
-    assert calls[-1][0] == "mlx"
-    assert calls[-1][2] == {"cache_limit_mb": 12}
 
     # GGUF prefers cadence-gguf-host over transcribe CLI.
     monkeypatch.setattr(
@@ -927,86 +896,6 @@ def test_cadence_host_session_tcp_and_early_exit(tmp_path: Path) -> None:
     os.chmod(broken_host, 0o755)
     with pytest.raises(RuntimeError, match="boom: bad model"):
         CadenceHostSession(broken_host, model_file, "nano-q3-gguf", startup_timeout_s=5.0)
-
-
-def test_mlx_audio_session_cache_limit_fallback_and_cleanup(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    events: list[tuple[str, Any]] = []
-    gc_calls: list[int] = []
-    monkeypatch.setattr(gc, "collect", lambda: gc_calls.append(1) or 0)
-
-    class _FakeModelClean:
-        def generate(self, audio: np.ndarray, *, language: str, transcript_mode: str) -> Any:
-            events.append(("generate_clean", (audio.dtype, language, transcript_mode, audio.shape)))
-            return types.SimpleNamespace(text="  clean transcript  ")
-
-    class _FakeMX:
-        def set_cache_limit(self, limit: int) -> None:
-            events.append(("set_cache_limit", limit))
-
-        def clear_cache(self) -> None:
-            events.append(("clear_cache", None))
-
-    class _FakeSTT:
-        def load(self, model_dir: str) -> _FakeModelClean:
-            events.append(("load", model_dir))
-            return _FakeModelClean()
-
-    session = MLXAudioSession(
-        tmp_path,
-        cache_limit_mb=12,
-        mx_module=_FakeMX(),
-        stt_module=_FakeSTT(),
-    )
-    assert isinstance(session, RuntimeSession)
-    assert events[0] == ("set_cache_limit", 12 * 1024 * 1024)
-    assert events[1] == ("load", str(tmp_path))
-
-    pcm = struct.pack("<2h", -32768, 16384)
-    assert session.transcribe(pcm, language="fr") == "clean transcript"
-    assert events[2] == ("generate_clean", (np.dtype("<f4"), "fr", "clean", (2,)))
-
-    session.close()
-    assert ("clear_cache", None) in events
-    assert len(gc_calls) >= 1
-    session.close()  # idempotent
-
-    # TypeError fallback when model.generate does not accept transcript_mode, plus mx.metal.*.
-    metal_events: list[tuple[str, Any]] = []
-
-    class _FakeModelLegacy:
-        def generate(self, audio: np.ndarray, *, language: str) -> str:
-            metal_events.append(("generate_legacy", (language, float(audio[0]))))
-            return "  legacy output  "
-
-    class _FakeMXMetal:
-        class _Metal:
-            @staticmethod
-            def set_cache_limit(limit: int) -> None:
-                metal_events.append(("metal_set_limit", limit))
-
-            @staticmethod
-            def clear_cache() -> None:
-                metal_events.append(("metal_clear_cache", None))
-
-        metal = _Metal()
-
-    class _FakeSTTLegacy:
-        def load(self, model_dir: str) -> _FakeModelLegacy:
-            return _FakeModelLegacy()
-
-    legacy_session = MLXAudioSession(
-        tmp_path,
-        cache_limit_mb=12,
-        mx_module=_FakeMXMetal(),
-        stt_module=_FakeSTTLegacy(),
-    )
-    assert metal_events[0] == ("metal_set_limit", 12 * 1024 * 1024)
-    assert legacy_session.transcribe(struct.pack("<1h", 0), language="en") == "legacy output"
-    legacy_session.close()
-    assert ("metal_clear_cache", None) in metal_events
 
 
 def test_transcribe_cli_session_argv_wav_and_cleanup(

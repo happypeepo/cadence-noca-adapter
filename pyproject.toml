@@ -25,12 +25,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-mlx = ["mlx-audio[stt]"]
 vad = ["onnxruntime"]
-all = [
-    "mlx-audio[stt]; sys_platform == 'darwin' and platform_machine == 'arm64'",
-    "onnxruntime",
-]
 
 [project.scripts]
 noca-voice = "noca_voice.cli:app"

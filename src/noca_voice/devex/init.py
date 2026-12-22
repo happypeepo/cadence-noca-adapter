@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import importlib
 import posixpath
 import shutil
 import sys
@@ -180,6 +181,12 @@ def resolve_skill_dir() -> Path:
     )
 
 
+# noca-voice is not on PyPI: a bare `uvx noca-voice` would run whatever claims that name.
+INSTALL_SOURCE = "git+https://github.com/happypeepo/cadence-noca-adapter.git"
+INSTALL_COMMAND = f"uv tool install {INSTALL_SOURCE}"
+UVX_ARGS = ("--from", INSTALL_SOURCE, "noca-voice")
+
+
 def resolve_executable_path() -> str:
     """Resolve the installed ``noca-voice`` entry point, falling back to ``sys.executable``."""
     found = shutil.which("noca-voice")
@@ -214,26 +221,26 @@ def resolve_mcp_command(
     if uvx_bin:
         if found:
             warning = (
-                "Detected ephemeral uvx path; registering 'uvx noca-voice mcp-serve'. "
-                "Tip: run 'uv tool install noca-voice' for faster offline startup."
+                "Detected ephemeral uvx path; registering a uvx launch from GitHub. "
+                f"Tip: run '{INSTALL_COMMAND}' for faster offline startup."
             )
         else:
             warning = (
-                "'noca-voice' was not found on PATH; registering 'uvx noca-voice mcp-serve'. "
-                "Tip: run 'uv tool install noca-voice' for faster offline startup."
+                "'noca-voice' was not found on PATH; registering a uvx launch from GitHub. "
+                f"Tip: run '{INSTALL_COMMAND}' for faster offline startup."
             )
-        return uvx_bin, ("noca-voice", "mcp-serve"), warning
+        return uvx_bin, (*UVX_ARGS, "mcp-serve"), warning
 
     fallback = resolve_executable_path()
     if found:
         warning = (
             f"Detected ephemeral uvx path '{found}', and 'uvx' was not found on PATH. "
-            "Tip: run 'uv tool install noca-voice' for a persistent installation."
+            f"Tip: run '{INSTALL_COMMAND}' for a persistent installation."
         )
     else:
         warning = (
             f"'noca-voice' and 'uvx' were not found on PATH; falling back to '{fallback}'. "
-            "Tip: run 'uv tool install noca-voice' for a persistent installation."
+            f"Tip: run '{INSTALL_COMMAND}' for a persistent installation."
         )
     return fallback, ("mcp-serve",), warning
 
@@ -270,6 +277,21 @@ def _default_noca_cli() -> Any:
     return NocaCLI()
 
 
+def _default_runtime_check(settings: Settings) -> tuple[bool, str]:
+    if settings.backend == "mock":
+        return True, "Mock backend configured (no local ASR runtime required)"
+    try:
+        module = importlib.import_module("noca_voice.core.cadence_runtime")
+    except ImportError as exc:
+        return False, f"Cadence runtime module unavailable: {exc}"
+    ok, detail = module.detect_available_runtime(
+        resolve_model_spec(settings.model_variant),
+        mlx_host_bin=settings.cadence_mlx_host_bin,
+        gguf_host_bin=settings.cadence_gguf_host_bin,
+    )
+    return bool(ok), str(detail)
+
+
 async def run_init(
     settings: Settings | None = None,
     *,
@@ -299,6 +321,9 @@ async def run_init(
         steps.append(f"Prepared model cache directory for {spec.variant} at {model_path.parent}")
     else:
         steps.append(f"Verified model weights for {spec.variant} at {model_path}")
+
+    runtime_ok, runtime_detail = _default_runtime_check(cfg)
+    steps.append(f"Checked ASR runtime ({'ok' if runtime_ok else 'MISSING'}): {runtime_detail}")
 
     # 2. Check microphone access.
     check_mic = mic_check_fn if mic_check_fn is not None else _default_mic_check

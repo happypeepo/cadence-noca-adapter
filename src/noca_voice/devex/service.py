@@ -8,7 +8,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from noca_voice.devex.init import is_ephemeral_uvx_path, resolve_executable_path
+from noca_voice.devex.init import UVX_ARGS, is_ephemeral_uvx_path, resolve_executable_path
 
 LAUNCHD_LABEL = "com.noca-voice.daemon"
 SYSTEMD_UNIT_NAME = "noca-voice.service"
@@ -28,7 +28,7 @@ def resolve_service_command(
 
     uvx_bin = shutil.which("uvx")
     if uvx_bin:
-        return uvx_bin, ("noca-voice", *args)
+        return uvx_bin, (*UVX_ARGS, *args)
 
     return resolve_executable_path(), tuple(args)
 
