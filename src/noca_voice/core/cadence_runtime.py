@@ -397,6 +397,8 @@ class CadenceHostSession:
 
         if not header.get("ok"):
             err = header.get("error") or header.get("message") or "unknown error"
+            if isinstance(err, dict):  # real host: {"error": {"message": ..., "type": ...}}
+                err = err.get("message") or err
             raise RuntimeError(f"Cadence host transcribe failed: {err}")
         transcript = header.get("transcript")
         if not isinstance(transcript, dict) or not isinstance(transcript.get("text"), str):

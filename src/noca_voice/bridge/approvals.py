@@ -88,6 +88,13 @@ class ApprovalLoop:
         if self._on_event is not None:
             self._on_event(event, data)
 
+    async def _respond_and_resume(
+        self, sandbox: str, task_id: str, request_id: str, decision: Literal["approve", "deny"]
+    ) -> None:
+        await self.cli.task_respond(sandbox, task_id, request_id, decision=decision)
+        # NOCA 0.0.1 only records the answer; the task stays parked until resumed without --query.
+        await self.cli.task_start(sandbox, task_id)
+
     async def handle_feedback(
         self,
         sandbox: str,
@@ -117,12 +124,7 @@ class ApprovalLoop:
 
         binary_decision = _narrow_binary_decision(confirm.decision)
         if binary_decision is not None:
-            await self.cli.task_respond(
-                sandbox,
-                task_id,
-                feedback.request_id,
-                decision=binary_decision,
-            )
+            await self._respond_and_resume(sandbox, task_id, feedback.request_id, binary_decision)
             responded = True
         elif confirm.decision == "ambiguous":
             await self.tts.speak(_RETRY_PROMPT)
@@ -131,12 +133,7 @@ class ApprovalLoop:
             attempts = 2
             retry_binary = _narrow_binary_decision(confirm.decision)
             if retry_binary is not None:
-                await self.cli.task_respond(
-                    sandbox,
-                    task_id,
-                    feedback.request_id,
-                    decision=retry_binary,
-                )
+                await self._respond_and_resume(sandbox, task_id, feedback.request_id, retry_binary)
                 responded = True
 
         outcome = ApprovalOutcome(

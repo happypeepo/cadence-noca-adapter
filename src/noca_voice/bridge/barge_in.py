@@ -7,7 +7,7 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
-from noca_voice.bridge.noca_cli import NocaCLI
+from noca_voice.bridge.noca_cli import NocaCLI, NocaCLIError
 from noca_voice.types import TranscriptResult, VoiceEventType
 
 BargeInAction = Literal["stop", "pause", "none"]
@@ -47,27 +47,30 @@ class BargeInHandler:
         sandbox: str,
         task_id: str,
         text: str,
+        error: str | None = None,
     ) -> None:
         if self._on_event is not None:
-            self._on_event(
-                "barge_in",
-                {
-                    "sandbox": sandbox,
-                    "task_id": task_id,
-                    "action": action,
-                    "transcript": text,
-                },
-            )
+            data = {"sandbox": sandbox, "task_id": task_id, "action": action, "transcript": text}
+            if error is not None:
+                data["error"] = error
+            self._on_event("barge_in", data)
 
     async def handle_transcript(self, sandbox: str, task_id: str, transcript: str) -> BargeInAction:
         """Inspect ``transcript`` and invoke ``task_stop`` / ``task_pause`` when matched."""
         action = classify_barge_in(transcript)
-        if action == "stop":
-            await self.cli.task_stop(sandbox, task_id)
-            self._emit("stop", sandbox, task_id, transcript)
-        elif action == "pause":
-            await self.cli.task_pause(sandbox, task_id)
-            self._emit("pause", sandbox, task_id, transcript)
+        if action == "none":
+            return action
+        try:
+            if action == "stop":
+                await self.cli.task_stop(sandbox, task_id)
+            else:
+                await self.cli.task_pause(sandbox, task_id)
+        except NocaCLIError as exc:
+            # NOCA 0.0.1 can queue the stop yet fail its own 30 s status check; report the error
+            # and keep listening so the operator can repeat the command (stop is idempotent).
+            self._emit(action, sandbox, task_id, transcript, error=str(exc))
+            return "none"
+        self._emit(action, sandbox, task_id, transcript)
         return action
 
 

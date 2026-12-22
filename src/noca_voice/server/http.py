@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
 import uvicorn
-from fastapi import FastAPI, File, Form, Query, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from noca_voice.config import Settings, load_settings
+from noca_voice.core.audio import AudioDecodeError
 from noca_voice.types import EngineManagerLike, TranscriptResult, VoiceEvent, VoiceEventType
 
 
@@ -185,6 +186,8 @@ def create_app(
                 tmp_path,
                 normalize=resolved_settings.normalize_dev_terms,
             )
+        except AudioDecodeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
             await file.close()
             if tmp_path is not None:

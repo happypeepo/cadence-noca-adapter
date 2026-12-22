@@ -42,6 +42,15 @@ def _json_result(payload: dict[str, Any]) -> CommandResult:
     return CommandResult(command=("noca",), returncode=0, stdout=json.dumps(payload), stderr="")
 
 
+def _text_result(stdout: str) -> CommandResult:
+    """Real NOCA 0.0.1 prints plain text for start/respond/pause/stop even with --output json."""
+    return CommandResult(command=("noca",), returncode=0, stdout=stdout, stderr="")
+
+
+RESPONDED = _text_result("Responded")
+RESUMED = _text_result("Started harness task t1 in sandbox box")
+
+
 def _tr(text: str, *, timed_out: bool = False) -> TranscriptResult:
     return TranscriptResult(text=text, duration_ms=600, inference_ms=25, timed_out=timed_out)
 
@@ -153,7 +162,7 @@ async def test_approval_tts_cooldown_runs_before_listen_even_on_noop(
         timeline.append("listen")
         return _tr("approve")
 
-    runner = FakeRunner([_json_result({"ok": True})])
+    runner = FakeRunner([RESPONDED, RESUMED])
     cli = NocaCLI(runner=runner)
     tts = TTSBackend(
         enabled=True,
@@ -171,7 +180,7 @@ async def test_approval_tts_cooldown_runs_before_listen_even_on_noop(
 
 
 async def test_approval_approve_and_deny_and_events() -> None:
-    runner = FakeRunner([_json_result({"ok": True}), _json_result({"ok": True})])
+    runner = FakeRunner([RESPONDED, RESUMED, RESPONDED, RESUMED])
     cli = NocaCLI(runner=runner)
     events: list[tuple[VoiceEventType, dict[str, Any]]] = []
     responses = [_tr("Approve!"), _tr("deny")]
@@ -209,7 +218,6 @@ async def test_approval_approve_and_deny_and_events() -> None:
             "noca",
             "task",
             "respond",
-            "--sandbox",
             "box",
             "--task-id",
             "t1",
@@ -220,11 +228,11 @@ async def test_approval_approve_and_deny_and_events() -> None:
             "--output",
             "json",
         ),
+        ("noca", "task", "start", "box", "--task-id", "t1", "--output", "json"),
         (
             "noca",
             "task",
             "respond",
-            "--sandbox",
             "box",
             "--task-id",
             "t1",
@@ -235,6 +243,7 @@ async def test_approval_approve_and_deny_and_events() -> None:
             "--output",
             "json",
         ),
+        ("noca", "task", "start", "box", "--task-id", "t1", "--output", "json"),
     ]
     assert [ev for ev, _ in events] == [
         "approval_requested",
@@ -246,7 +255,7 @@ async def test_approval_approve_and_deny_and_events() -> None:
 
 async def test_approval_reprompts_once_on_ambiguity() -> None:
     # Case 1: ambiguous -> approve (responds on 2nd attempt)
-    runner_ok = FakeRunner([_json_result({"ok": True})])
+    runner_ok = FakeRunner([RESPONDED, RESUMED])
     cli_ok = NocaCLI(runner=runner_ok)
     spoken: list[str] = []
     answers_ok = [_tr("maybe"), _tr("yes")]
@@ -274,7 +283,7 @@ async def test_approval_reprompts_once_on_ambiguity() -> None:
     assert out_ok.responded is True
     assert out_ok.attempts == 2
     assert len(spoken) == 2
-    assert len(runner_ok.calls) == 1
+    assert [c[2] for c in runner_ok.calls] == ["respond", "start"]
 
     # Case 2: ambiguous -> ambiguous (fails closed, never calls task_respond)
     runner_fail = FakeRunner([])
@@ -352,7 +361,8 @@ async def test_approval_loop_polling_deduplicates_and_stops_on_terminal() -> Non
         [
             _json_result({"state": "running"}),
             _json_result(pending_payload),
-            _json_result({"ok": True}),  # task_respond for req-1
+            RESPONDED,  # task_respond for req-1
+            RESUMED,  # task start without --query resumes the parked task
             _json_result(pending_payload),  # repeated request_id must be ignored
             _json_result({"state": "completed"}),
         ]
@@ -429,7 +439,7 @@ def test_barge_in_loop_rejects_negative_idle_backoff() -> None:
 
 
 async def test_barge_in_loop_stop_terminates_and_calls_task_stop() -> None:
-    runner = FakeRunner([_json_result({"ok": True})])
+    runner = FakeRunner([_text_result("Stopped")])
     events: list[tuple[VoiceEventType, dict[str, Any]]] = []
     handler = BargeInHandler(
         NocaCLI(runner=runner),
@@ -450,9 +460,7 @@ async def test_barge_in_loop_stop_terminates_and_calls_task_stop() -> None:
     assert actions == ["stop"]
     assert responses == [_tr("pause")]
     assert sleeps == []
-    assert runner.calls == [
-        ("noca", "task", "stop", "--sandbox", "box", "--task-id", "t-1", "--output", "json")
-    ]
+    assert runner.calls == [("noca", "task", "stop", "box", "--task-id", "t-1", "--output", "json")]
     assert events == [
         (
             "barge_in",
@@ -461,8 +469,35 @@ async def test_barge_in_loop_stop_terminates_and_calls_task_stop() -> None:
     ]
 
 
+async def test_barge_in_loop_survives_cli_error_and_retries_stop() -> None:
+    # Real NOCA 0.0.1: stop gets queued but the CLI exits 1 after its internal 30 s exec timeout.
+    killed = CommandResult(
+        command=("noca", "task", "stop"), returncode=1, stdout="", stderr="Error: signal: killed"
+    )
+    runner = FakeRunner([killed, _text_result("Stopped")])
+    events: list[tuple[VoiceEventType, dict[str, Any]]] = []
+    handler = BargeInHandler(
+        NocaCLI(runner=runner), on_event=lambda ev, data: events.append((ev, data))
+    )
+    responses = [_tr("stop"), _tr("stop")]
+
+    async def _listen() -> TranscriptResult:
+        return responses.pop(0)
+
+    async def _sleep(seconds: float) -> None:
+        return None
+
+    actions = await BargeInLoop(handler, _listen, sleep_fn=_sleep).run("box", "t-1")
+
+    assert actions == ["stop"]
+    assert len(runner.calls) == 2
+    assert [d["action"] for _, d in events] == ["stop", "stop"]
+    assert "signal: killed" in events[0][1]["error"]
+    assert "error" not in events[1][1]
+
+
 async def test_barge_in_loop_pause_records_and_continues() -> None:
-    runner = FakeRunner([_json_result({"ok": True}), _json_result({"ok": True})])
+    runner = FakeRunner([_text_result("Paused"), _text_result("Paused")])
     events: list[tuple[VoiceEventType, dict[str, Any]]] = []
     handler = BargeInHandler(
         NocaCLI(runner=runner),
@@ -483,8 +518,8 @@ async def test_barge_in_loop_pause_records_and_continues() -> None:
     assert actions == ["pause", "stop"]
     assert sleeps == []
     assert runner.calls == [
-        ("noca", "task", "pause", "--sandbox", "box", "--task-id", "t-2", "--output", "json"),
-        ("noca", "task", "stop", "--sandbox", "box", "--task-id", "t-2", "--output", "json"),
+        ("noca", "task", "pause", "box", "--task-id", "t-2", "--output", "json"),
+        ("noca", "task", "stop", "box", "--task-id", "t-2", "--output", "json"),
     ]
     assert [data["action"] for _, data in events] == ["pause", "stop"]
 

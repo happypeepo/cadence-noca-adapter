@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import time
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,8 @@ class VADConfig:
     energy_threshold: float = 0.015
     frame_ms: int = 30
     min_speech_ms: int = 90
+    # Audio kept from before the detector fires, so soft onsets (the "a" in "approve") survive.
+    pre_roll_ms: int = 300
 
 
 @dataclass(frozen=True)
@@ -132,6 +135,7 @@ class EndpointingVAD:
         speech_detected = False
         pending_speech_frames: list[bytes] = []
         pending_speech_ms = 0
+        pre_roll: deque[bytes] = deque(maxlen=max(0, cfg.pre_roll_ms // cfg.frame_ms))
         collected = bytearray()
 
         silence_frame_ms = 0
@@ -151,10 +155,12 @@ class EndpointingVAD:
                     pending_speech_ms += frame_ms
                     if pending_speech_ms >= cfg.min_speech_ms:
                         speech_detected = True
-                        for buffered in pending_speech_frames:
+                        for buffered in (*pre_roll, *pending_speech_frames):
                             collected.extend(buffered)
                         pending_speech_frames.clear()
                 else:
+                    pre_roll.extend(pending_speech_frames)
+                    pre_roll.append(frame)
                     pending_speech_frames.clear()
                     pending_speech_ms = 0
 
@@ -197,11 +203,13 @@ class EndpointingVAD:
                 )
 
         if not speech_detected:
+            # The mic iterator's own deadline usually ends the stream just before timeout_ms;
+            # no speech at all must still read as a timeout so confirmations fail closed.
             return VADResult(
                 pcm_16k_mono=b"",
                 duration_ms=0,
                 speech_detected=False,
-                timed_out=False,
+                timed_out=True,
             )
 
         pcm = bytes(collected)
