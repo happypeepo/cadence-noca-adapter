@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 from pydantic import BaseModel
 
-from noca_voice.bridge.noca_cli import NocaCLI, PendingFeedback
+from noca_voice.bridge.noca_cli import NocaCLI, NocaCLIError, PendingFeedback
 from noca_voice.bridge.tts import TTSBackend
 from noca_voice.types import (
     ConfirmDecision,
@@ -17,6 +18,8 @@ from noca_voice.types import (
     VoiceEventType,
     classify_confirmation,
 )
+
+logger = logging.getLogger(__name__)
 
 ACTIVE_TASK_STATES: frozenset[str] = frozenset(
     {"starting", "running", "awaiting_feedback", "paused"}
@@ -36,6 +39,7 @@ class ApprovalOutcome(BaseModel):
     raw_transcript: str
     tool_name: str | None = None
     state_id: str | None = None
+    error: str | None = None
 
 
 def format_approval_prompt(feedback: PendingFeedback) -> str:
@@ -90,10 +94,17 @@ class ApprovalLoop:
 
     async def _respond_and_resume(
         self, sandbox: str, task_id: str, request_id: str, decision: Literal["approve", "deny"]
-    ) -> None:
-        await self.cli.task_respond(sandbox, task_id, request_id, decision=decision)
-        # NOCA 0.0.1 only records the answer; the task stays parked until resumed without --query.
-        await self.cli.task_start(sandbox, task_id)
+    ) -> str | None:
+        """Deliver the decision and resume the task; return the error text if NOCA failed."""
+        try:
+            await self.cli.task_respond(sandbox, task_id, request_id, decision=decision)
+            # NOCA 0.0.1 only records the answer; the task stays parked until resumed without
+            # --query.
+            await self.cli.task_start(sandbox, task_id)
+        except NocaCLIError as exc:
+            logger.warning("Could not deliver %s for %s: %s", decision, request_id, exc)
+            return str(exc)
+        return None
 
     async def handle_feedback(
         self,
@@ -121,11 +132,14 @@ class ApprovalLoop:
         confirm = classify_confirmation(transcript_res.text, timed_out=transcript_res.timed_out)
         attempts = 1
         responded = False
+        error: str | None = None
 
         binary_decision = _narrow_binary_decision(confirm.decision)
         if binary_decision is not None:
-            await self._respond_and_resume(sandbox, task_id, feedback.request_id, binary_decision)
-            responded = True
+            error = await self._respond_and_resume(
+                sandbox, task_id, feedback.request_id, binary_decision
+            )
+            responded = error is None
         elif confirm.decision == "ambiguous":
             await self.tts.speak(_RETRY_PROMPT)
             retry_res = await self.listen_fn(_RETRY_PROMPT)
@@ -133,8 +147,10 @@ class ApprovalLoop:
             attempts = 2
             retry_binary = _narrow_binary_decision(confirm.decision)
             if retry_binary is not None:
-                await self._respond_and_resume(sandbox, task_id, feedback.request_id, retry_binary)
-                responded = True
+                error = await self._respond_and_resume(
+                    sandbox, task_id, feedback.request_id, retry_binary
+                )
+                responded = error is None
 
         outcome = ApprovalOutcome(
             request_id=feedback.request_id,
@@ -144,6 +160,7 @@ class ApprovalLoop:
             raw_transcript=confirm.raw_transcript,
             tool_name=feedback.tool_name,
             state_id=feedback.state_id,
+            error=error,
         )
         self._emit(
             "approval_resolved",
@@ -163,6 +180,8 @@ class ApprovalLoop:
         outcomes: list[ApprovalOutcome] = []
         seen_request_ids: set[str] = set()
         polls = 0
+        resume_owed = False
+        last_status_error: str | None = None
 
         while True:
             if stop_event is not None and stop_event.is_set():
@@ -170,8 +189,26 @@ class ApprovalLoop:
             if max_polls is not None and polls >= max_polls:
                 break
 
-            status = await self.cli.task_status(sandbox, task_id)
             polls += 1
+            try:
+                status = await self.cli.task_status(sandbox, task_id)
+            except NocaCLIError as exc:
+                if str(exc) != last_status_error:  # log an outage once, not on every poll
+                    logger.warning("Could not read status of task %s, retrying: %s", task_id, exc)
+                last_status_error = str(exc)
+                await self._sleep_fn(self.poll_interval_ms / 1000.0)
+                continue
+            last_status_error = None
+
+            if status.state != "awaiting_feedback":
+                resume_owed = False
+            elif resume_owed and not status.pending_feedback:
+                # The answer was recorded but the resume failed: retry only the resume.
+                try:
+                    await self.cli.task_start(sandbox, task_id)
+                    resume_owed = False
+                except NocaCLIError as exc:
+                    logger.warning("Could not resume task %s, retrying: %s", task_id, exc)
 
             if status.state == "awaiting_feedback":
                 for feedback in status.pending_feedback:
@@ -180,7 +217,14 @@ class ApprovalLoop:
                     if feedback.request_id in seen_request_ids:
                         continue
                     seen_request_ids.add(feedback.request_id)
-                    outcomes.append(await self.handle_feedback(sandbox, task_id, feedback))
+                    outcome = await self.handle_feedback(sandbox, task_id, feedback)
+                    outcomes.append(outcome)
+                    if outcome.error is not None:
+                        resume_owed = True
+                        # Ask again if NOCA still lists the request as pending.
+                        seen_request_ids.discard(feedback.request_id)
+                    elif outcome.responded:
+                        resume_owed = False
 
             if status.state in TERMINAL_TASK_STATES or status.state not in ACTIVE_TASK_STATES:
                 break

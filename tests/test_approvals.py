@@ -397,6 +397,96 @@ async def test_approval_loop_polling_deduplicates_and_stops_on_terminal() -> Non
     assert poll_sleeps == [0.5, 0.5, 0.5]
 
 
+CLI_FAILED = CommandResult(
+    command=("noca",), returncode=1, stdout="", stderr="Error: gateway unavailable"
+)
+PENDING = _json_result(
+    {
+        "state": "awaiting_feedback",
+        "pending_feedback": [{"request_id": "req-1", "tool_name": "write", "arguments": {}}],
+    }
+)
+# Real NOCA 0.0.1 state once an answer is recorded but the task has not been resumed.
+ANSWERED_BUT_PARKED = _json_result(
+    {"state": "awaiting_feedback", "requests": [{"id": "req-1", "status": "answered"}]}
+)
+COMPLETED = _json_result({"state": "completed"})
+
+
+@pytest.mark.parametrize(
+    ("responses", "expected_commands", "expected_responded"),
+    [
+        pytest.param(
+            [CLI_FAILED, PENDING, RESPONDED, RESUMED, COMPLETED],
+            ["status", "status", "respond", "start", "status"],
+            [True],
+            id="status-fails-then-recovers",
+        ),
+        pytest.param(
+            [PENDING, CLI_FAILED, PENDING, RESPONDED, RESUMED, COMPLETED],
+            ["status", "respond", "status", "respond", "start", "status"],
+            [False, True],
+            id="respond-fails-then-asks-again",
+        ),
+        pytest.param(
+            [
+                PENDING,
+                RESPONDED,
+                CLI_FAILED,
+                ANSWERED_BUT_PARKED,
+                CLI_FAILED,
+                ANSWERED_BUT_PARKED,
+                RESUMED,
+                ANSWERED_BUT_PARKED,
+                COMPLETED,
+            ],
+            [
+                "status",
+                "respond",
+                "start",
+                "status",
+                "start",
+                "status",
+                "start",
+                "status",
+                "status",
+            ],
+            [False],
+            id="resume-fails-then-retried-without-asking",
+        ),
+    ],
+)
+async def test_approval_loop_survives_cli_errors(
+    responses: list[CommandResult], expected_commands: list[str], expected_responded: list[bool]
+) -> None:
+    runner = FakeRunner(responses)
+    events: list[tuple[VoiceEventType, dict[str, Any]]] = []
+    listens = 0
+
+    async def _sleep(seconds: float) -> None:
+        return None
+
+    async def _listen(prompt: str) -> TranscriptResult:
+        nonlocal listens
+        listens += 1
+        return _tr("approve")
+
+    loop = ApprovalLoop(
+        NocaCLI(runner=runner),
+        _listen,
+        TTSBackend(enabled=False, stderr_stream=io.StringIO()),
+        sleep_fn=_sleep,
+        on_event=lambda ev, data: events.append((ev, data)),
+    )
+    outcomes = await loop.run("box", "t1")
+
+    assert [c[2] for c in runner.calls] == expected_commands
+    assert [o.responded for o in outcomes] == expected_responded
+    assert listens == len(expected_responded)
+    resolved = [data for ev, data in events if ev == "approval_resolved"]
+    assert [d["error"] is None for d in resolved] == expected_responded
+
+
 async def test_approval_loop_stop_event_and_max_polls() -> None:
     runner = FakeRunner(
         [
